@@ -31,3 +31,5 @@ Thumbs.db
 # Coverage / test
 coverage/
 .nyc_output/
+.hidden/
+.vscode/
