@@ -6,6 +6,7 @@ import {
   type LangfuseSpanClient,
 } from "langfuse";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { checkRateLimit } from "./rate-limit.js";
 
 type Parent = LangfuseTraceClient | LangfuseSpanClient;
 
@@ -61,18 +62,40 @@ export function currentParent(): Parent | undefined {
 type ToolHandler = (args?: any, extra?: any) => Promise<CallToolResult>;
 
 /**
- * Wrap a tool handler so each call becomes a Langfuse trace.
- * Captures input args, output (or error), tool name, and request id.
+ * Wrap a tool handler so each call:
+ *   1. Passes the tier-based rate limit (returns isError 429-equivalent if not).
+ *   2. Becomes a Langfuse trace with input/output/error captured.
+ *
+ * Tools opt in just by being registered with this wrapper — no per-tool config.
  */
 export function instrumentTool<H extends ToolHandler>(toolName: string, handler: H): H {
-  if (!langfuse) return handler;
-
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const wrapped = (async (args?: any, extra?: any): Promise<CallToolResult> => {
+    // Rate limit check happens BEFORE Langfuse trace creation — denied calls
+    // shouldn't show up as full traces, just as cheap events on the parent.
+    const rl = checkRateLimit(extra?.authInfo);
+    if (!rl.ok) {
+      currentParent()?.event({
+        name: "rate-limit:denied",
+        input: { tool: toolName, clientId: extra?.authInfo?.clientId },
+        metadata: { reason: rl.reason },
+      });
+      return {
+        isError: true,
+        content: [{ type: "text", text: rl.reason }],
+      };
+    }
+
+    if (!langfuse) {
+      return (handler as ToolHandler)(args, extra);
+    }
+
     const requestId = extra?.requestId as unknown;
+    const clientId = extra?.authInfo?.clientId as unknown;
     const trace = langfuse.trace({
       name: `tool:${toolName}`,
       input: args,
+      userId: typeof clientId === "string" ? clientId : undefined,
       metadata: requestId !== undefined ? { requestId } : undefined,
     });
     return parentStore.run(trace, async () => {

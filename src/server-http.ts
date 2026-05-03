@@ -42,6 +42,15 @@ app.use(express.json({ limit: "10mb" }));
  */
 const transports = new Map<string, StreamableHTTPServerTransport>();
 
+// Liveness probe — open, no auth. Container orchestrators poll this.
+app.get("/health", (_req, res) => {
+  res.json({
+    status: "ok",
+    sessions: transports.size,
+    uptime_s: Math.round(process.uptime()),
+  });
+});
+
 function isInitialize(body: unknown): boolean {
   return (
     typeof body === "object" &&
@@ -61,7 +70,10 @@ app.post("/mcp", bearerAuth, async (req: Request, res: Response): Promise<void> 
     transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
-        console.error(`[workshop-mcp] session opened: ${id}`);
+        const who = (req as Request & { auth?: { clientId?: string; extra?: { tier?: string } } }).auth;
+        console.error(
+          `[workshop-mcp] session opened: ${id} (${who?.clientId ?? "?"}/${who?.extra?.tier ?? "?"})`,
+        );
         transports.set(id, transport);
       },
       onsessionclosed: (id) => {
@@ -69,7 +81,12 @@ app.post("/mcp", bearerAuth, async (req: Request, res: Response): Promise<void> 
         transports.delete(id);
       },
     });
-    const server = createServer();
+    // Hand the bearer's identity to createServer so tier gating filters the
+    // tool list before the client ever sees it. The in-handler requireTier
+    // check stays in place as defence-in-depth.
+    const server = createServer(
+      (req as Request & { auth?: import("@modelcontextprotocol/sdk/server/auth/types.js").AuthInfo }).auth,
+    );
     await server.connect(transport);
   } else {
     res.status(400).json({

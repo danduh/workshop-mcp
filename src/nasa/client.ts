@@ -1,8 +1,13 @@
 import "dotenv/config";
 import { currentParent } from "../util/langfuse.js";
+import { memoize } from "../util/cache.js";
 
 const BASE_URL = "https://api.nasa.gov";
 const IMAGES_BASE_URL = "https://images-api.nasa.gov";
+
+/** Cache TTL for NASA responses. APOD, Mars data, etc. are immutable per
+ *  parameter set, so 5 minutes is fine and dramatically cuts repeat traffic. */
+const CACHE_TTL_MS = 5 * 60 * 1000;
 
 /**
  * NASA API key. Falls back to `DEMO_KEY` (rate-limited to 30/hour, 50/day,
@@ -52,6 +57,15 @@ export async function nasaFetch<T>(
 }
 
 async function fetchJson<T>(url: URL, label: string, options: FetchOptions = {}): Promise<T> {
+  // The cache key intentionally drops the api_key — it's the same secret on
+  // every request and would just bloat keys. memoize() emits cache:hit /
+  // cache:miss events on the active Langfuse trace so you can see hit ratios
+  // in the dashboard.
+  const cacheKey = `${label}:${redact(url)}`;
+  return memoize(cacheKey, CACHE_TTL_MS, () => doFetch<T>(url, label, options));
+}
+
+async function doFetch<T>(url: URL, label: string, options: FetchOptions): Promise<T> {
   const start = Date.now();
 
   // If a tool trace is active, attach this fetch as a child span. Otherwise no-op.

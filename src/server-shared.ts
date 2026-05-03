@@ -1,8 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { registerAllTools } from "./tools/index.js";
 import { registerAllResources } from "./resources/index.js";
 import { registerAllPrompts } from "./prompts/index.js";
 import { shutdown as shutdownLangfuse } from "./util/langfuse.js";
+import { applyTierGating } from "./auth/tool-gating.js";
 
 /**
  * Build a fully-configured `McpServer` with every tool, resource, and prompt
@@ -10,18 +12,23 @@ import { shutdown as shutdownLangfuse } from "./util/langfuse.js";
  * (`server-http.ts`) so the protocol surface is identical regardless of
  * transport.
  *
- * For HTTP in stateful mode, each session gets its own `McpServer` instance —
- * call this once per new session.
+ * If `authInfo` is provided (HTTP path), tier gating is applied — basic
+ * clients won't see premium-only tools in `tools/list`. Stdio passes
+ * `undefined` and gets the full toolset.
+ *
+ * For HTTP in stateful mode, each session gets its own `McpServer` instance.
  */
-export function createServer(): McpServer {
+export function createServer(authInfo?: AuthInfo): McpServer {
   const server = new McpServer({
     name: "workshop-mcp",
-    version: "0.7.0",
+    version: "1.0.0",
   });
 
   registerAllTools(server);
   registerAllResources(server);
   registerAllPrompts(server);
+
+  applyTierGating(server, authInfo);
 
   return server;
 }

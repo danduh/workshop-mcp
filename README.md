@@ -1,204 +1,279 @@
-# Step 09 — Advanced: sampling, elicitation, roots
+# Step 10 — Production patterns
 
-> **You are on branch `09-advanced`.** When you finish this step, run `git checkout 10-production` to continue.
-> The master plan lives in [WORKSHOP.md](./WORKSHOP.md).
+> **You are on branch `10-production`. This is the last step.**
+> Master plan: [WORKSHOP.md](./WORKSHOP.md). Demo notes (gitignored): `.hidden/demos.md`.
 
 ## Learning objectives
 
 By the end of this step you will:
 
-- Have used **sampling** to ask the client's LLM to do work, instead of bringing your own model
-- Have used **elicitation** to interrupt a tool and ask the user a yes/no before continuing
-- Have used **roots** to write to the filesystem within boundaries the client declared
-- Understand why these three primitives exist — and what kind of MCP server you can build *only* with them
+- Have a **TTL cache** in front of every NASA call, with hit/miss visible in Langfuse
+- Have a **token-bucket rate limiter** keyed by bearer (or by `stdio:local` for local sessions)
+- See **capability filtering** at session init — basic clients get a different `tools/list` than premium
+- Know how to **containerise** the server, where the gotchas are on serverless, and what's left for production
 
 ## What's new in this branch
 
 ```
-src/tools/summarize-apod.ts        ← NEW: sampling — calls back to the client's LLM
-src/tools/save-apod.ts             ← NEW: roots — writes APOD inside a client-declared dir
-src/tools/neo-history.ts           ← UPDATED: elicits confirmation when num_weeks > 4
-src/tools/index.ts                 ← registers both new tools
+src/util/cache.ts                  ← TTL memoizer; emits cache:hit / cache:miss Langfuse events
+src/util/rate-limit.ts             ← token bucket per (bearer|stdio); per-tier capacity
+src/util/langfuse.ts               ← instrumentTool now also rate-limits (rejects with isError)
+src/auth/tool-gating.ts            ← applyTierGating(server, authInfo) — disable() premium tools for basic
+src/server-shared.ts               ← createServer(authInfo?) threads identity into gating
+src/server-http.ts                 ← /health endpoint; passes req.auth into createServer
+src/nasa/client.ts                 ← every fetch is wrapped in memoize() with a 5-minute TTL
+Dockerfile                         ← multi-stage build, non-root user, HEALTHCHECK
+.dockerignore                      ← keep build context lean
 ```
 
-These three are MCP's **bidirectional** features. Up to now everything has been client-asks-server; now the server asks the client.
-
-## The mental model
-
-```
-              client                    server
-                │                         │
-   ┌────────────┤   tools/call            │  ◄─ tool/resource/prompt requests (everything before now)
-   │            ├────────────────────────▶│
-   │            │                         │
-   │            │   sampling/createMessage│  ◄─ server asks the client's LLM to generate text
-   │            │◀────────────────────────┤
- server-      ┐ │   message               │
- initiated   ─┤ ├────────────────────────▶│
-             ┘ │                         │
-   │            │   elicitation/create    │  ◄─ server asks the user a question via the client's UI
-   │            │◀────────────────────────┤
-   │            │   { action, content }   │
-   │            ├────────────────────────▶│
-   │            │                         │
-   │            │   roots/list            │  ◄─ server asks for the directories it's allowed to touch
-   └────────────│◀────────────────────────┤
-                │   { roots: [...] }      │
-                ├────────────────────────▶│
-```
-
-## 1. Sampling — `summarize_apod`
+## 1. Caching — `src/util/cache.ts`
 
 ```ts
-const result = await extra.sendRequest({
-  method: "sampling/createMessage",
-  params: {
-    messages: [{ role: "user", content: { type: "text", text: "Summarize this APOD ..." } }],
-    systemPrompt: "You are a science writer. Be concise and concrete.",
-    maxTokens: 200,
-    temperature: 0.3,
+export async function memoize<T>(key, ttlMs, producer): Promise<T> {
+  const hit = get<T>(key);
+  if (hit !== undefined) {
+    currentParent()?.event({ name: "cache:hit", input: { key, ttlMs } });
+    return hit;
   }
-}, CreateMessageResultSchema);
+  currentParent()?.event({ name: "cache:miss", input: { key, ttlMs } });
+  const value = await producer();
+  put(key, value, ttlMs);
+  return value;
+}
 ```
 
-The **server requests inference**. The **client provides** it: picks the model, optionally asks the user to approve, runs the LLM, returns the message. The server never sees an API key.
+`fetchJson()` now wraps every NASA call:
 
-This inverts the typical direction. It's the answer to "I want to ship an MCP server that needs an LLM, but I don't want to bake in OpenAI/Anthropic credentials". Push the model choice (and the cost) to the user.
+```ts
+const cacheKey = `${label}:${redact(url)}`;
+return memoize(cacheKey, CACHE_TTL_MS, () => doFetch(url, label, options));
+```
 
-| | Without sampling | With sampling |
+Two effects:
+
+| | Without cache | With cache |
 |---|---|---|
-| API keys | Server holds them | Client holds them |
-| Model choice | Server pins | User picks (in the client's settings) |
-| Cost | Server pays | User pays |
-| Approval | Implicit | Client can require user click-through (Inspector does) |
+| First call to `get_apod 2024-01-01` | Hits api.nasa.gov | Hits api.nasa.gov |
+| Repeat call within 5 min | Hits api.nasa.gov | Returns instantly |
+| Langfuse trace | one `fetch:NASA API` span | one `cache:hit` event, no span |
 
-**Compatibility**: most modern MCP clients support sampling — Inspector, VSCode, Cursor, Claude Desktop. If a client doesn't, our tool returns a clear error.
+The cache key drops `api_key` (single-tenant on this server) but keeps every other query param so each `(date, hd)` combo gets its own slot.
 
-## 2. Elicitation — `get_neo_history` confirmation
+**This is in-process only.** With multiple pods, each has its own copy and hit ratio drops. Production: swap for Redis or a shared cache.
 
-In step 06 we built `get_neo_history` with progress + cancellation. In step 08 we gated it behind `premium`. Now: ask the user before we run an expensive multi-week fetch.
+## 2. Rate limiting — `src/util/rate-limit.ts`
+
+Token-bucket per identity:
+
+| Tier | Capacity (burst) | Steady rate |
+|---|---|---|
+| `premium` | 60 | 60 / minute |
+| `basic` | 10 | 10 / minute |
+| `unauthenticated` (stdio) | 100 | 100 / minute |
+
+Stdio's "100/min" is for the trusted local user — not really protecting the server, just preventing a runaway loop.
 
 ```ts
-if (num_weeks > 4) {
-  const elicit = await extra.sendRequest({
-    method: "elicitation/create",
-    params: {
-      message: `This will fetch ${num_weeks} weeks of NEO data — that's ${num_weeks} chained calls to NASA. Proceed?`,
-      requestedSchema: {
-        type: "object",
-        properties: {
-          confirmed: {
-            type: "boolean",
-            title: "Proceed with multi-week fetch?",
-            description: `${num_weeks} sequential NASA calls; could take 10+ seconds.`,
-            default: false,
-          },
-        },
-      },
-    },
-  }, ElicitResultSchema);
-  if (elicit.action !== "accept" || elicit.content?.confirmed !== true) {
-    return toolError(new Error(`User ${elicit.action}ed the ${num_weeks}-week fetch.`));
+export function checkRateLimit(authInfo): { ok: true } | { ok: false; reason: string } {
+  const tier = getTier(authInfo);
+  const limit = LIMITS[tier];
+  const key = authInfo ? `bearer:${authInfo.token}` : "stdio:local";
+  const result = consume(key, limit);
+  return result.ok ? { ok: true } : { ok: false, reason: `Rate limit exceeded (${limit.label})...` };
+}
+```
+
+`instrumentTool` now wraps every tool with this check **before** opening the Langfuse trace. Denied calls become a cheap `rate-limit:denied` event on the parent (or stderr if no parent), not a full trace — keeps the dashboard clean when bots hammer you.
+
+## 3. Capability filtering — `src/auth/tool-gating.ts`
+
+Basic clients shouldn't even *see* premium tools in `tools/list`. We do this at session init by reaching into the SDK's internal registry and calling `disable()`:
+
+```ts
+const PREMIUM_TOOLS = new Set(["get_near_earth_objects", "get_neo_history"]);
+
+export function applyTierGating(server: McpServer, authInfo?: AuthInfo): void {
+  const tier = getTier(authInfo);
+  if (tier === "premium" || tier === "unauthenticated") return;
+
+  const registry = (server as any)._registeredTools;
+  for (const name of PREMIUM_TOOLS) {
+    registry?.[name]?.disable?.();
   }
 }
 ```
 
-The client renders the `requestedSchema` as a form, shows the user, and returns one of `{ action: "accept" | "decline" | "cancel", content }`. Three terminal states:
+`createServer(authInfo?)` calls this after `registerAll*()`. The HTTP entry passes `req.auth`; stdio passes `undefined` (full toolset).
 
-| `action` | Meaning |
-|---|---|
-| `accept` | User filled the form and submitted; `content` has the values |
-| `decline` | User explicitly said no — different from cancel |
-| `cancel` | User dismissed the dialog without answering |
+> **Defence in depth.** The in-handler `requireTier(...)` check from step 08 stays. Capability filtering hides the tool; the runtime check rejects the call if a malicious client tried to invoke it anyway. Belt and suspenders.
 
-**Why `requestedSchema` and not just a yes/no?** Because elicitation supports rich forms: enums, multi-selects, numbers, arrays. It's the same primitive used for "the agent needs to confirm a destructive action with you" *and* "the agent needs you to fill in a missing field" — including, eventually, OAuth flows in step 10.
+> **Heads-up on private API.** `_registeredTools` is an SDK internal — a future SDK version could rename it. If basic clients suddenly see premium tools again, that's the field to check.
 
-If the client doesn't support elicitation, `sendRequest` throws. We log and proceed unconfirmed — degrade gracefully so older clients still work.
-
-## 3. Roots — `save_apod_to_disk`
+## 4. `/health` endpoint
 
 ```ts
-const result = await extra.sendRequest(
-  { method: "roots/list", params: {} },
-  ListRootsResultSchema,
-);
-const fileRoot = result.roots.find(r => r.uri.startsWith("file://"));
-const rootPath = path.resolve(fileURLToPath(fileRoot.uri));
-const target = path.resolve(rootPath, filename);
-if (!target.startsWith(rootPath + path.sep)) {
-  return toolError(new Error("Refusing path escape."));
-}
-await fs.writeFile(target, imageBytes);
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok", sessions: transports.size, uptime_s: Math.round(process.uptime()) });
+});
 ```
 
-Roots are **the client's declaration of where the server is allowed to operate**. The server has no inherent permission to touch the filesystem — it has to ask, get a list of permitted directories, and stay within them.
+No auth, no DB, no upstream calls — just confirms the process is up and counts open sessions. Container orchestrators (Docker, Kubernetes, Fly.io, Cloud Run) poll this.
 
-Three things to do every time:
+## 5. Containerisation — `Dockerfile`
 
-1. **Ask** — `roots/list` request
-2. **Choose** — pick a `file://` root (clients may also expose `https://` workspaces, etc.)
-3. **Sandbox** — resolve target path and refuse if it escapes the root (`..` traversal, symlinks, absolute paths)
+```dockerfile
+FROM node:20-alpine AS builder
+WORKDIR /app
+COPY package*.json tsconfig.json ./
+RUN npm ci
+COPY src ./src
+RUN npm run build
 
-Without roots a tool that wrote anywhere on disk would be a security catastrophe. Roots make the server *ask permission* before touching the filesystem — and make the boundaries explicit and inspectable.
+FROM node:20-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3300
+EXPOSE 3300
+COPY package*.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=builder /app/dist ./dist
+USER node
+HEALTHCHECK CMD wget -qO- http://localhost:${PORT}/health || exit 1
+CMD ["node", "dist/server-http.js"]
+```
 
-VSCode auto-exposes its workspace folders as roots. Inspector lets you configure roots in its settings. Cursor varies by version.
+Multi-stage so the final image has no source, no TypeScript compiler, no dev deps. Runs as `node` user (UID 1000), not root. Image size: ~200 MB (Alpine + Node + production deps).
+
+Build and run:
+
+```bash
+docker build -t workshop-mcp .
+docker run --rm -p 3300:3300 --env-file .env workshop-mcp
+```
+
+## Deployment shapes
+
+| Target | What changes | What's tricky |
+|---|---|---|
+| **Container (Docker, Kubernetes, Fly.io, Cloud Run)** | Use the Dockerfile as-is | Stateful sessions need sticky routing — load balancer must keep a client's requests on one pod. Kubernetes: session affinity via `service.spec.sessionAffinity: ClientIP` or use cookies. Or run stateless (sessionIdGenerator: undefined) and lose progress notifications. |
+| **Cloudflare Workers / Bun / Deno** | Swap `StreamableHTTPServerTransport` for `WebStandardStreamableHTTPServerTransport` (the SDK provides both). Drop Express, use the platform's native `Request`/`Response`. | No long-lived in-process state — Workers can be evicted between requests. Move sessions to Durable Objects. |
+| **Vercel / AWS Lambda** | One McpServer per invocation. Stateless mode only (sessionIdGenerator: undefined). | Cold starts on the first request. SSE / streaming has spotty support; a pure JSON-response transport is safer. |
+| **Long-running VM** | Just `node dist/server-http.js` behind a reverse proxy (nginx, Caddy) for TLS. | Easiest path; no exotic constraints. |
+
+## Production checklist
+
+Before shipping outside the workshop, walk through these:
+
+- [ ] **CORS origin** restricted (`origin: ["https://your-ide.example"]`, not `true`)
+- [ ] **DNS rebinding protection** — set `allowedHosts` on the StreamableHTTPServerTransport options
+- [ ] **TLS** at the reverse proxy or LB; `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`
+- [ ] **Token storage** moved off the env-var allowlist to a real source (KMS-encrypted DB, secrets manager, JWT verification)
+- [ ] **Token rotation + expiry** — wire `expiresAt` into AuthInfo, return 401 with `error="token_expired"`
+- [ ] **Rate-limit store** moved to Redis if you have multiple pods
+- [ ] **Cache backend** moved to Redis or Memcached
+- [ ] **Logs scrubbed** — never log full request bodies; redact `api_key`, `Authorization`, NASA responses with PII (you don't have any here, but the pattern matters)
+- [ ] **Langfuse retention + access** — who can see traces? Workshop traces include user inputs
+- [ ] **Graceful shutdown timeout** — give Langfuse + active sessions time to drain on SIGTERM. Default `process.exit(0)` after `await shutdown()` is OK; if you have other resources, drain them too
+- [ ] **Health and readiness split** — `/health` is liveness ("am I a process?"); a separate `/ready` checks upstream NASA reachability before accepting traffic
+- [ ] **Metrics** — add a `/metrics` endpoint or push to Prometheus / OpenTelemetry alongside Langfuse
+- [ ] **Auth on the inspector port** if you expose it remotely — Inspector's "direct" mode bypasses no auth, but proxy mode is wide open
 
 ## Run and test
 
-### Sampling — Inspector
+```bash
+npm run typecheck
+
+# Stdio (no rate limit visible — generous limits, no auth)
+npm run inspect
+
+# HTTP with rate limit + tier gating + caching
+WORKSHOP_TOKENS=workshop-basic:alice:basic,workshop-premium:bob:premium \
+  npm run dev:http
+```
+
+### Watch the cache work
+
+Run `get_apod` twice for the same date inside 5 minutes. First call shows a `fetch:NASA API` span in Langfuse (~300-800 ms). Second call shows just a `cache:hit` event, no span — instant.
+
+### Watch tier gating
 
 ```bash
-npm run inspect
+# Basic — tools/list excludes get_neo_history and get_near_earth_objects
+SESSION=$(curl -sS -i -X POST http://localhost:3300/mcp \
+  -H "Authorization: Bearer workshop-basic" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
+  | tr -d '\r' | grep -i mcp-session-id | awk '{print $2}')
+
+# Send initialized
+curl -sS -o /dev/null -X POST http://localhost:3300/mcp \
+  -H "Authorization: Bearer workshop-basic" -H "Mcp-Session-Id: $SESSION" \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# tools/list — observe shorter list for basic
+curl -sS -X POST http://localhost:3300/mcp \
+  -H "Authorization: Bearer workshop-basic" -H "Mcp-Session-Id: $SESSION" \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
 
-Run `summarize_apod` with `date: "2024-01-01"`. Inspector will:
+### Watch rate limiting
 
-1. Show a dialog asking you to approve the sampling request
-2. Forward the request to its configured LLM (you may need to set an API key in Inspector's settings)
-3. Return the summary as the model's response
-4. The tool result will show **"Summary via client LLM (model: <name>, stop reason: ...)"**
+Spam `ping` 15 times as basic (capacity 10):
 
-If you decline the approval, the tool reports the error.
-
-### Elicitation — anywhere supporting it
-
-Run `get_neo_history` with `num_weeks: 6` (above the threshold). The client should pop up a dialog asking "Proceed with multi-week fetch?" with a checkbox. Click cancel/decline → tool returns `User cancelled the 6-week fetch.` Click accept and confirm the checkbox → tool runs as normal.
-
-`num_weeks: 3` doesn't trigger elicitation — it's below the threshold. Tweak the threshold in the source (`ELICIT_THRESHOLD_WEEKS`).
-
-### Roots — Inspector
-
-In Inspector's **Configuration** → **Roots**, add a directory (e.g. `/tmp/apod-test`). Run `save_apod_to_disk` with `date: "2024-01-01"`. Tool returns:
-
-```
-Saved **NGC 1232: A Grand Design Spiral Galaxy** (... bytes) to:
-  /tmp/apod-test/apod-2024-01-01.jpg
-Root: /tmp/apod-test
+```bash
+for i in $(seq 1 15); do
+  curl -sS -X POST http://localhost:3300/mcp \
+    -H "Authorization: Bearer workshop-basic" -H "Mcp-Session-Id: $SESSION" \
+    -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\"}}" \
+    | grep -oE '"text":"[^"]{0,80}"' | head -1
+done
 ```
 
-Without roots configured: tool returns `Client has no declared roots — nothing I'm allowed to write to.`
+You'll see the first 10 succeed and the next 5 return `Rate limit exceeded (10/min for tier 'basic')...`.
 
-### Roots — VSCode
+### `/health`
 
-Open a workspace; VSCode automatically exposes the workspace folder as a root. The tool finds it without configuration.
+```bash
+curl http://localhost:3300/health
+# → {"status":"ok","sessions":2,"uptime_s":34}
+```
 
 ## Exercise
 
-1. **Multi-step elicitation.** Modify `summarize_apod` to first elicit a `style` (enum of "formal" / "casual" / "rhyming") before sampling. Use the elicited value in the systemPrompt.
-2. **Roots picker.** When more than one root is provided, instead of picking the first `file://`, elicit the user's choice as an enum. Pure roots → elicitation chain demo.
-3. **Stretch — sampling with image input.** Some clients support image content blocks in sampling messages. Pass the APOD image base64 alongside the text and ask "describe what you see in this image."
-4. **Stretch — model preferences.** Sampling supports `modelPreferences` to hint the desired model. Add `modelPreferences: { hints: [{ name: "claude-3-5-sonnet" }], intelligencePriority: 0.8 }` and observe how the client honours it.
+1. **Cache invalidation.** Add a `nasa://cache/clear` resource that empties the cache (admin-tier only). What new tier do you add?
+2. **Per-route rate limits.** Different tools deserve different limits — `summarize_apod` is expensive (sampling round trip), `ping` is free. Add a tool-level override.
+3. **Redis-backed everything.** Replace the in-memory cache and rate-limit Maps with Redis. Same API surface, different storage.
+4. **Stretch — JWT.** Replace `WORKSHOP_TOKENS` with a JWT verifier (`jose`). Tier becomes a JWT claim. The middleware shape doesn't change — just the lookup.
+5. **Stretch — OpenTelemetry.** Add OTLP export alongside Langfuse so traces fan out to multiple observability backends.
 
 ## Common gotchas
 
-- **Sampling needs client capability.** A client that doesn't advertise sampling at initialize time can't be asked. Our error handling catches this and reports it cleanly — clients vary in support.
-- **Elicitation isn't validation.** A user can `decline` a request that the schema says is required. Always handle the three actions explicitly. `default: false` on a boolean doesn't mean the user has to flip it true.
-- **Roots can be relative URIs.** Some clients pass things like `file:///workspace/proj`. Always `fileURLToPath` + `path.resolve` to canonicalise before comparing.
-- **Path escape is real.** Even with the client's permission, sanitise filenames (no path separators, no `..`). The check `target.startsWith(rootPath + path.sep)` is the canonical pattern; don't reinvent it with regex.
-- **Network calls inside elicitation timeouts.** Some clients time out elicitation if the user doesn't respond fast. Don't block other I/O while you wait. Our handler does the elicit *before* fetching, which is the correct order.
+- **The cache hides bugs.** A flaky upstream succeeds once, gets cached, and looks healthy forever. Add a `Cache-Control: no-cache` bypass for debugging, and short TTLs in development.
+- **Rate limiting on `_meta`.** A retrying client may include the same request id; rate-limit by `(token, request-pattern)` instead of every JSON-RPC call if your client retries aggressively.
+- **`disable()` is idempotent and silent.** If a tool is already disabled, calling disable() again is a no-op. If `enable()` is called somewhere else (no current code does), gating breaks. Keep one source of truth.
+- **`/health` should never auth.** Probe traffic shouldn't need credentials. If you put auth on it, your orchestrator silently believes the service is dead.
+- **Stateful HTTP + autoscaling = sticky sessions or a session store.** A pod scaling down evicts every session it owns. Plan for it: either pin clients (sticky), or move session state out of memory.
 
-## Next
+## You're done
 
-```bash
-git checkout 10-production
-```
+The whole arc:
+
+| | |
+|---|---|
+| Step 00 | TS scaffold |
+| Step 01 | Hello world over stdio |
+| Step 02 | First NASA tool with Zod |
+| Step 03 | Tools deep dive — refactor + outputSchema |
+| Step 04 | Resources — static + templated |
+| Step 05 | Prompts — autocompletion via `completable()` |
+| Step 06 | Observability with Langfuse |
+| Step 07 | Streamable HTTP + CORS |
+| Step 08 | Bearer auth + tier gating |
+| Step 09 | Sampling, elicitation, roots |
+| Step 10 | Caching, rate limiting, capability filtering, deployment |
+
+`git checkout main` to see the master plan again. `git tag` lists every checkpoint. Use any of them as a starting point for your own server.
