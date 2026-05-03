@@ -1,12 +1,17 @@
 {
   "//": "Copy this file to .vscode/mcp.json (which is git-ignored).",
   "//1": "VSCode 1.99+ and Cursor both read this format.",
-  "//2": "After saving mcp.json, open the Chat view and the workshop-mcp server should appear.",
+  "//2": "Two server entries — one stdio (default), one HTTP. Pick whichever you want active.",
+  "//3": "For HTTP, run `npm run dev:http` in another terminal first.",
   "servers": {
-    "workshop-mcp": {
+    "workshop-mcp-stdio": {
       "type": "stdio",
       "command": "npx",
       "args": ["tsx", "${workspaceFolder}/src/server.ts"]
+    },
+    "workshop-mcp-http": {
+      "type": "http",
+      "url": "http://localhost:3300/mcp"
     }
   }
 }

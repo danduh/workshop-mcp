@@ -1,216 +1,239 @@
-# Step 06 — Observability with Langfuse (+ progress + cancellation)
+# Step 07 — HTTP transport (Streamable HTTP)
 
-> **You are on branch `06-observability`.** When you finish this step, run `git checkout 07-http-transport` to continue.
+> **You are on branch `07-http-transport`.** When you finish this step, run `git checkout 08-auth` to continue.
 > The master plan lives in [WORKSHOP.md](./WORKSHOP.md).
 
 ## Learning objectives
 
 By the end of this step you will:
 
-- Understand why **production MCP observability lives outside the protocol**, not in `notifications/message`
-- Have shipped a **Langfuse-instrumented server** with traces per tool call and child spans per upstream API request
-- Use **`AsyncLocalStorage`** to propagate trace context across async boundaries without plumbing it through every function
-- Know how to **respect cancellation** in long-running tools and emit **progress** the client can render
-
-## Why Langfuse, not MCP-native logging?
-
-MCP has a built-in `notifications/message` channel — useful for **client-facing logs** (showing log lines in the IDE in real time, filterable by level). It is **not** an observability platform: there's no search, no aggregation, no retention, no cost/latency dashboards, no replay.
-
-For production telemetry you want a real platform. We use Langfuse:
-
-| Concern | MCP `notifications/message` | Langfuse |
-|---|---|---|
-| Audience | The user, in their IDE | The operator, on a dashboard |
-| Persistence | None — ephemeral | Searchable, retained |
-| Structure | Free-form text | Trace → span → trace metadata, with timing and IO |
-| LLM-aware | No | Yes — generations, tokens, costs |
-| Replay | No | Full request/response replay |
-
-We dropped the MCP-native logger in this step. **Progress and cancellation stay** — those are protocol-level UX features, not observability, and Langfuse can't replace them.
+- Have **the same MCP server running on two transports** — stdio and Streamable HTTP — with no duplication of tool/resource/prompt code
+- Understand the **session lifecycle** (`Mcp-Session-Id`, initialize, GET for SSE, DELETE for termination)
+- Know the difference between **stateful and stateless** modes and when to pick each
+- Have driven the HTTP server with `curl` and seen the raw protocol traffic
 
 ## What's new in this branch
 
 ```
-src/util/langfuse.ts          ← NEW: Langfuse client + AsyncLocalStorage + instrumentTool helper
-src/util/logger.ts            ← REMOVED: replaced by Langfuse
-src/nasa/client.ts            ← every fetch becomes a child span of the active trace
-src/server.ts                 ← graceful shutdown calls langfuse.shutdownAsync()
-src/tools/*.ts                ← every tool handler wrapped with instrumentTool("name", fn)
-.env.example                  ← LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST
-package.json                  ← + langfuse@3.x
+src/server-shared.ts        ← createServer() factory + attachShutdownHandlers()
+src/server.ts               ← stdio entry, slimmed to use createServer()
+src/server-http.ts          ← NEW: Express + StreamableHTTPServerTransport
+.vscode/mcp.example.json    ← second entry for the HTTP transport
+package.json                ← + express, + @types/express, + dev:http / start:http scripts
 ```
 
-## Setup
+The tool/resource/prompt code in `src/tools/`, `src/resources/`, `src/prompts/` is **untouched**. That's the point: transport is one concern, protocol surface is another.
 
-```bash
-# 1. Sign up — free tier at https://cloud.langfuse.com (or use a self-hosted instance)
-# 2. Create a project, copy the public + secret keys.
-# 3. Add to .env:
-#      LANGFUSE_PUBLIC_KEY=pk-lf-…
-#      LANGFUSE_SECRET_KEY=sk-lf-…
-#      LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or us.cloud.langfuse.com / your self-host
+## stdio vs HTTP — when to use which
+
+| | **stdio** | **Streamable HTTP** |
+|---|---|---|
+| Spawn model | Client launches server as child process | Server runs independently, client connects over network |
+| Sessions | One-to-one | One-to-many (many clients per server) |
+| Auth | Implicit (whoever spawned the process) | Explicit — bearer tokens, OAuth, etc. (step 08) |
+| Networking | None | Need a port, possibly TLS, possibly a reverse proxy |
+| Ideal for | Local dev tools, IDE integrations | Hosted servers, multi-user agents, remote MCP |
+| Hot-reload | Restart client | Just restart the server |
+
+**Streamable HTTP** is the spec's name for the modern HTTP transport (introduced in MCP 2025-03-26, replacing the old SSE-based transport). Single endpoint, three HTTP verbs.
+
+## The session lifecycle
+
+```
+client                                   server
+  │                                        │
+  │  POST /mcp  {method:"initialize"}      │
+  ├───────────────────────────────────────▶│
+  │                                        │   sessionIdGenerator() → "abc-123"
+  │      200 OK                            │   onsessioninitialized("abc-123")
+  │      Mcp-Session-Id: abc-123           │   transports["abc-123"] = transport
+  │      {result: {...}}                   │
+  │◀───────────────────────────────────────┤
+  │                                        │
+  │  POST /mcp  {method:"tools/call",…}    │
+  │  Mcp-Session-Id: abc-123               │
+  ├───────────────────────────────────────▶│
+  │      200 OK / SSE chunked              │
+  │◀───────────────────────────────────────┤
+  │                                        │
+  │  GET /mcp  (open notifications stream) │
+  │  Mcp-Session-Id: abc-123               │
+  ├───────────────────────────────────────▶│
+  │      200 OK / Content-Type: text/event-stream
+  │◀━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━│  (long-lived; server pushes notifications)
+  │                                        │
+  │  DELETE /mcp                           │
+  │  Mcp-Session-Id: abc-123               │
+  ├───────────────────────────────────────▶│   onsessionclosed("abc-123")
+  │      204 No Content                    │   transports.delete("abc-123")
+  │◀───────────────────────────────────────┤
 ```
 
-The code accepts `LANGFUSE_BASE_URL`, `LANGFUSE_BASEURL` (SDK default), and `LANGFUSE_HOST` — paste from any source.
+Three verbs at one endpoint:
 
-If keys aren't set, the server logs `[langfuse] keys not set in .env — traces will not be sent` on startup and runs unchanged. If keys are set, you'll see `[langfuse] enabled — baseUrl=…` instead.
+| | Role |
+|---|---|
+| `POST /mcp` | JSON-RPC requests + notifications (client → server) |
+| `GET /mcp` | Open the server-initiated SSE stream (notifications/progress flow back here) |
+| `DELETE /mcp` | Explicit session termination |
 
-### Verify your setup before running the server
-
-```bash
-npm run test:trace
-```
-
-This script (in `scripts/test-trace.ts`) bypasses MCP entirely — it just creates one Langfuse trace with a child span and flushes. Useful for confirming your keys + base URL are correct *without* the MCP layer in the way. After it prints `✓ trace shipped`, refresh Langfuse → look for `workshop-mcp:test-trace`.
-
-## The instrumentation layer — `src/util/langfuse.ts`
-
-Three primitives:
+## Stateful vs stateless
 
 ```ts
-const langfuse = new Langfuse({ publicKey, secretKey, baseUrl });
-const parentStore = new AsyncLocalStorage<LangfuseTraceClient | LangfuseSpanClient>();
+// Stateful — what we use here
+new StreamableHTTPServerTransport({
+  sessionIdGenerator: () => randomUUID(),
+})
 
-// 1. Wrap a tool handler so every call becomes a trace.
-export function instrumentTool(name, handler) { /* ... */ }
-
-// 2. Read the active trace/span from anywhere.
-export function currentParent() { return parentStore.getStore(); }
-
-// 3. Flush + close on shutdown.
-export async function shutdown() { await langfuse?.shutdownAsync(); }
+// Stateless — every request is independent, no session id
+new StreamableHTTPServerTransport({
+  sessionIdGenerator: undefined,
+})
 ```
 
-### `AsyncLocalStorage` — why?
+| | **Stateful** | **Stateless** |
+|---|---|---|
+| Sessions | Yes — server tracks each client | No — every request is fresh |
+| Notifications / progress | ✅ via SSE | ❌ no persistent connection |
+| Cancellation | ✅ | Limited |
+| Per-request memory | One `McpServer` per session | Could share or recreate per request |
+| Horizontal scaling | Sticky sessions or shared store needed | Trivial — any pod handles any request |
+| Verdict | Default for full-featured MCP | When you need to scale a read-only tool surface across many pods |
 
-Every NASA fetch needs to attach as a child span of "the trace this tool call started". We could plumb the trace through every function call, but that pollutes signatures and breaks utility libraries. Node's `AsyncLocalStorage` solves it: store the trace once at the top of the async tree, read it from anywhere underneath.
+We use **stateful** because step 06's progress notifications and cancellation only work over a persistent stream.
+
+## The transport-per-session pattern
 
 ```ts
-return parentStore.run(trace, async () => {
-  // Anything in here, no matter how deeply nested, can call currentParent() and get this trace
-  await getApod(args);  // NASA fetch inside picks it up automatically
+const transports = new Map<string, StreamableHTTPServerTransport>();
+
+app.post("/mcp", async (req, res) => {
+  const sessionId = req.header("mcp-session-id");
+  let transport: StreamableHTTPServerTransport;
+
+  if (sessionId && transports.has(sessionId)) {
+    transport = transports.get(sessionId)!;       // existing session
+  } else if (!sessionId && isInitialize(req.body)) {
+    // new session — create transport, give it an McpServer
+    transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (id) => transports.set(id, transport),
+      onsessionclosed: (id) => transports.delete(id),
+    });
+    const server = createServer();
+    await server.connect(transport);
+  } else {
+    res.status(400).json({ error: "..." });
+    return;
+  }
+
+  await transport.handleRequest(req, res, req.body);
 });
 ```
 
-This is the same pattern OpenTelemetry uses for context propagation — small, idiomatic, no magic.
+Two things to notice:
 
-### `instrumentTool` — one wrap per tool
-
-```ts
-server.registerTool(
-  "ping",
-  config,
-  instrumentTool("ping", async () => ({ /* ... */ })),
-);
-```
-
-The wrapper:
-
-1. Starts a `langfuse.trace({ name: "tool:ping", input: args })`
-2. Runs the handler inside `parentStore.run(trace, ...)`
-3. Updates the trace with the result on success, or marks it as an error on `isError: true` / thrown exception
-4. Returns the original result unchanged
-
-If Langfuse isn't configured, `instrumentTool` is the identity function — zero overhead.
-
-## NASA fetches as child spans — `src/nasa/client.ts`
-
-```ts
-async function fetchJson<T>(url, label, options): Promise<T> {
-  const span = currentParent()?.span({
-    name: `fetch:${label}`,
-    input: { method: "GET", url: redact(url) },
-  });
-
-  try {
-    const res = await fetch(url, { signal: options.signal });
-    // …
-    span?.end({ output: { status: res.status, duration_ms } });
-    return data;
-  } catch (err) {
-    span?.end({ level: "ERROR", statusMessage: err.message });
-    throw err;
-  }
-}
-```
-
-Three things to notice:
-
-| | Why |
-|---|---|
-| **`currentParent()?.span(...)`** | `?.` lets the same code run with or without an active trace, and with or without Langfuse configured |
-| **`redact(url)`** | The `api_key` query param shouldn't end up in your trace inputs — strip it before logging |
-| **`span?.end(...)` in both branches** | Langfuse spans are open until you call `end`. Forgetting on the error path leaks open spans |
-
-## Progress + cancellation — same as before
-
-`get_neo_history` still:
-
-- Sends `notifications/progress` between weekly chunks (so the IDE shows a progress bar)
-- Checks `extra.signal.aborted` in the loop
-- Passes `extra.signal` to `getNeoFeed`, which forwards to `fetch`
-
-These are **protocol features for the client**, not observability for the operator. Both stay regardless of which telemetry platform you pick.
-
-## Graceful shutdown — flushing the buffer
-
-```ts
-async function gracefulExit(signal): Promise<void> {
-  console.error(`[workshop-mcp] ${signal} — flushing telemetry`);
-  try { await shutdownLangfuse(); } catch (err) { /* … */ }
-  process.exit(0);
-}
-process.on("SIGINT", () => void gracefulExit("SIGINT"));
-process.on("SIGTERM", () => void gracefulExit("SIGTERM"));
-```
-
-Langfuse buffers events and flushes in batches. If the process exits without `flushAsync` / `shutdownAsync`, in-flight traces are lost. Stdio clients (Inspector, IDEs) usually send SIGTERM before killing — these handlers catch the window.
-
-> Caveat: stdio servers running under an IDE may be SIGKILL'd if shutdown takes too long. For guaranteed delivery in a hot environment, run over HTTP (step 07) where you control the lifecycle.
+1. **One `McpServer` per session.** Each session gets its own server instance — that's how per-client state (e.g. step 08's auth context) gets scoped properly.
+2. **The 400 branch is critical.** Non-initialize requests without a session id, or with a stale session id, must be rejected — otherwise a misbehaving client could leak state from another session.
 
 ## Run and test
 
-```bash
-npm run typecheck
-npm run inspect
-```
-
-In Inspector, run any tool and then open Langfuse:
-
-1. **`ping`** — should appear as a one-span trace named `tool:ping`.
-2. **`get_apod`** with `date: "2024-01-01"` — `tool:get_apod` trace with two child spans: `fetch:NASA API` (the JSON call) and possibly the inner image fetch (if you choose to instrument it — exercise 1).
-3. **`get_neo_history`** with `start_date: "2024-01-01", num_weeks: 3` — one trace, three sequential `fetch:NASA API` spans, each with `duration_ms` in its output.
-4. **Cancel mid-run** — the in-flight span ends with `level: "ERROR"` and `statusMessage: "..."`.
-
-Or pipe raw JSON-RPC and check the Langfuse dashboard:
+### Start the HTTP server
 
 ```bash
-printf '%s\n%s\n%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1.0"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_apod","arguments":{"date":"2024-01-01"}}}' \
-| timeout 30 node_modules/.bin/tsx src/server.ts 2>/dev/null
+npm run dev:http
+# → [workshop-mcp] HTTP listening on http://localhost:3300/mcp
 ```
 
-Wait ~5 seconds for the buffer to flush, refresh Langfuse → you'll see `tool:get_apod` with its child fetch span.
+### Drive it with `curl` (the underlying truth)
+
+```bash
+# 1. Initialize — capture the session id
+SESSION=$(curl -sS -i -X POST http://localhost:3300/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}' \
+  | tee /dev/stderr | grep -i "^mcp-session-id:" | sed 's/.*: //;s/\r//')
+echo "session: $SESSION"
+
+# 2. Send the initialized notification
+curl -sS -X POST http://localhost:3300/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Mcp-Session-Id: $SESSION" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# 3. Call ping
+curl -sS -X POST http://localhost:3300/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Mcp-Session-Id: $SESSION" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{}}}'
+
+# 4. Terminate
+curl -sS -X DELETE http://localhost:3300/mcp -H "Mcp-Session-Id: $SESSION"
+```
+
+### Inspector
+
+```bash
+npm run inspect:http
+```
+
+Inspector launches → in the UI pick **Streamable HTTP** as transport, set URL to `http://localhost:3300/mcp`, click **Connect**. From here it behaves identically to the stdio Inspector — every tool/resource/prompt is the same.
+
+### VSCode
+
+`.vscode/mcp.example.json` now has two entries — `workshop-mcp-stdio` and `workshop-mcp-http`. After `cp .vscode/mcp.example.json .vscode/mcp.json`, the HTTP server appears in VSCode's chat MCP picker. (Run `npm run dev:http` first.)
+
+### Two clients, one server
+
+The HTTP version is multi-tenant. Open Inspector AND VSCode against the same server simultaneously — they get distinct session ids, distinct `McpServer` instances, but share the underlying tool definitions and the same Langfuse project. Distinct sessions show up as separate traces.
+
+## Langfuse on HTTP
+
+Same instrumentation as step 06 — every tool call becomes a Langfuse trace, every NASA fetch becomes a child span. The `AsyncLocalStorage`-based context propagation works identically because we attached the trace at the *handler* level, not the transport level.
+
+One small win: HTTP gives the SIGTERM handler more time to flush. Stdio servers can be SIGKILL'd by impatient clients; an HTTP server you control runs until it gets a clean signal.
 
 ## Exercise
 
-1. **Wrap `get_apod`'s inner image fetch** in a Langfuse span. Hint: `currentParent()?.span({ name: "fetch:apod-image", input: { url } })`.
-2. **Add a `metadata` field** on the root trace with the user's identity. (Spoiler: there's no auth yet — that's step 08. For now, log the request id.)
-3. **Score a tool result.** Langfuse traces support `trace.score({ name, value })`. Add a heuristic score on `get_neo_history` — e.g., score 1.0 if cancellation worked cleanly, 0.0 if the run completed despite a cancel signal.
-4. **Stretch**: instrument resources and prompts too. The pattern is the same — wrap their callbacks in a function that creates a trace.
+1. **Add a `/health` endpoint** that returns `{status:"ok", sessions: <count>}` — useful for load balancer probes. Use the `transports.size`.
+2. **Add CORS** so a browser-based client can connect: `app.use(cors({ origin: "..." }))`. (Stateful HTTP MCP from a browser is rare but possible.)
+3. **Switch one route to stateless mode** — `/mcp/stateless`, `sessionIdGenerator: undefined`. Drive it with curl (no session header). Confirm progress notifications no longer come back.
+4. **Stretch**: try running two HTTP servers behind a sticky-session load balancer (e.g. nginx with `ip_hash`). Confirm sessions stay pinned.
+
+## CORS — why it's enabled
+
+We mount `cors()` so the **MCP Inspector can connect in "direct" mode** (no proxy) from your browser. Three things had to happen:
+
+```ts
+app.use(cors({
+  origin: true,                                              // echo the request origin
+  exposedHeaders: ["Mcp-Session-Id"],                        // let JS read the session id
+  allowedHeaders: ["Content-Type", "Mcp-Session-Id", "Authorization", "Accept"],
+}));
+```
+
+| Without this... | What breaks |
+|---|---|
+| no `cors()` middleware | Inspector's `OPTIONS /mcp` preflight fails — "direct" mode can't connect at all |
+| no `exposedHeaders: ["Mcp-Session-Id"]` | preflight passes, but the browser hides the session id from the Inspector → every request looks "uninitialized" |
+| no `Authorization` in `allowedHeaders` | bearer tokens (step 08) get stripped by the browser before they reach the server |
+
+> **Production note**: `origin: true` is permissive — it echoes whatever origin sent the request. In production, lock it to specific origins (`origin: ["https://my-ide.example.com"]`) or use an allow-list function.
 
 ## Common gotchas
 
-- **`AsyncLocalStorage` and event handlers.** ALS context is preserved across `await`, but if you stash a callback into a `setTimeout` or attach a listener, the context is captured at *registration* time, not call time. Usually fine; occasionally surprising.
-- **Forgetting to `.end()` a span.** It stays open in Langfuse, looking like a hung operation. Always `span?.end(...)` in both success and error paths — wrap with try/finally if the logic gets complex.
-- **`api_key` in trace inputs.** Treat the whole `URL.searchParams` as untrusted from a leak-perspective. The `redact()` helper in `client.ts` is the pattern.
-- **Stdio + flush.** If the parent IDE kills the child fast, traces in the buffer never ship. SIGTERM handlers help but aren't a guarantee. HTTP (step 07) is more controllable.
-- **Cost.** Langfuse Cloud free tier covers basic workshop use. For production, watch the trace volume — every fetch is a span.
+- **`Accept: application/json, text/event-stream`**. The transport requires both content types in the Accept header. Forget it and you get a 406. Inspector and IDE clients set this automatically.
+- **Body parsing**. The transport needs `req.body` already parsed. `app.use(express.json())` handles that for POST.
+- **GET 405 / 404**. Hitting GET without an active session returns 400. GET is for the SSE stream, not for browsing.
+- **Multiple `McpServer` instances**. In stateful mode you get one per session — for thousands of concurrent users that's a lot of objects. Production servers typically share state via external stores (Redis, etc.) and recreate the McpServer wrapper as needed.
+- **DNS rebinding protection**. Production servers should set `allowedHosts` in the transport options to prevent local-network attacks. We skip it here for clarity.
+- **CORS without exposed headers is silently broken**. The `Mcp-Session-Id` header issue is the most common Inspector "I'm connected but nothing works" symptom. Always include it.
 
 ## Next
 
 ```bash
-git checkout 07-http-transport
+git checkout 08-auth
 ```
