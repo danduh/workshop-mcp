@@ -1,13 +1,15 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { registerAllTools } from "./tools/index.js";
+import { registerAllResources } from "./resources/index.js";
 
 const server = new McpServer({
   name: "workshop-mcp",
-  version: "0.3.0",
+  version: "0.4.0",
 });
 
 registerAllTools(server);
+registerAllResources(server);
 
 async function main(): Promise<void> {
   const transport = new StdioServerTransport();

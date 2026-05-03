@@ -114,7 +114,8 @@ export interface ImageSearchResponse {
 }
 
 export async function searchImages(args: {
-  q: string;
+  q?: string | undefined;
+  nasa_id?: string | undefined;
   media_type?: "image" | "video" | "audio" | undefined;
   year_start?: string | undefined;
   year_end?: string | undefined;
@@ -125,6 +126,70 @@ export async function searchImages(args: {
     if (value !== undefined) url.searchParams.set(key, String(value));
   }
   return fetchJson<ImageSearchResponse>(url, "NASA Images API");
+}
+
+export interface ImageAssetResponse {
+  collection: {
+    items: Array<{ href: string }>;
+  };
+}
+
+export async function getImageAssets(nasaId: string): Promise<ImageAssetResponse> {
+  const url = new URL(`/asset/${encodeURIComponent(nasaId)}`, IMAGES_BASE_URL);
+  return fetchJson<ImageAssetResponse>(url, "NASA Images API");
+}
+
+/** Combines `/search?nasa_id=` (metadata) with `/asset/` (URLs). */
+export async function getImageDetails(nasaId: string): Promise<{
+  nasa_id: string;
+  title?: string;
+  description?: string;
+  date_created?: string;
+  media_type?: string;
+  keywords?: string[];
+  center?: string;
+  photographer?: string;
+  assets: Array<{ href: string }>;
+}> {
+  const [search, assets] = await Promise.all([
+    searchImages({ nasa_id: nasaId }),
+    getImageAssets(nasaId),
+  ]);
+  const item = search.collection.items[0];
+  const data = item?.data[0];
+  return {
+    nasa_id: nasaId,
+    title: data?.title,
+    description: data?.description,
+    date_created: data?.date_created,
+    media_type: data?.media_type,
+    keywords: data?.keywords,
+    center: data?.center,
+    photographer: data?.photographer,
+    assets: assets.collection.items,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// EPIC (Earth Polychromatic Imaging Camera)
+// ---------------------------------------------------------------------------
+
+export interface EpicImage {
+  identifier: string;
+  caption: string;
+  image: string;
+  date: string;
+  centroid_coordinates: { lat: number; lon: number };
+  coords?: unknown;
+}
+
+export async function getEpicForDate(date: string): Promise<EpicImage[]> {
+  return nasaFetch<EpicImage[]>(`/EPIC/api/natural/date/${date}`);
+}
+
+export async function getEpicAvailableDates(): Promise<string[]> {
+  const raw = await nasaFetch<Array<{ date: string }>>("/EPIC/api/natural/all");
+  return raw.map((d) => d.date);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,157 +1,125 @@
-# Step 03 — Tools deep dive
+# Step 04 — Resources
 
-> **You are on branch `03-tools-deep-dive`.** When you finish this step, run `git checkout 04-resources` to continue.
+> **You are on branch `04-resources`.** When you finish this step, run `git checkout 05-prompts` to continue.
 > The master plan lives in [WORKSHOP.md](./WORKSHOP.md).
-
-> **Note on the workshop plan**: `WORKSHOP.md` originally listed Mars Rover Photos as the second tool in this step. While building the workshop we discovered that endpoint (`api.nasa.gov/mars-photos/...`) is dead — the third-party Heroku app it proxied to has been retired. We swapped in NASA's Image and Video Library, which is a richer tool anyway: the same lesson, plus a real-world reminder that *upstream APIs change and your MCP server needs to adapt*.
 
 ## Learning objectives
 
 By the end of this step you will:
 
-- Have a **scalable file layout** for tools — one file per tool with a `register(server)` export
-- Understand the right way to handle **upstream API errors** vs Zod validation errors
-- Have shipped tools that demonstrate **enums, ranges, multi-image responses, and structured output**
-- Know what `outputSchema` + `structuredContent` are for, and when to use them
+- Understand the **difference between a tool and a resource**, and when to reach for which
+- Have shipped a **static resource**, a **URI template** with no listing, and a **URI template with a custom list callback**
+- Know the shape of `resources/list` and `resources/read` JSON-RPC traffic
 
 ## What's new in this branch
 
 ```
-src/util/tool-error.ts              ← shared helper turning thrown errors into isError:true
-src/tools/
-├── index.ts                        ← registerAllTools(server)
-├── ping.ts                         ← extracted from server.ts
-├── apod.ts                         ← extracted from server.ts
-├── image-search.ts                 ← NEW (NASA Image and Video Library)
-└── near-earth-objects.ts           ← NEW (with outputSchema)
-src/nasa/client.ts                  ← extended: searchImages, getNeoFeed, types
-src/server.ts                       ← shrinks to ~20 lines: setup + registerAllTools
+src/resources/
+├── index.ts                  ← registerAllResources(server)
+├── missions.ts               ← STATIC: nasa://missions
+├── image-by-id.ts            ← TEMPLATE: nasa://images/{nasa_id}
+└── epic-by-date.ts           ← TEMPLATE: nasa://epic/{date}
+src/nasa/client.ts            ← extended: getImageDetails, getEpicForDate, getEpicAvailableDates
+src/server.ts                 ← also calls registerAllResources(server)
 ```
 
-The server file got **smaller** as we added two tools. That's the win of this layout.
+## Tool vs Resource — the mental model
 
-## The pattern
+| | **Tool** | **Resource** |
+|---|---|---|
+| Verb | "Do" | "Read" |
+| Side effects | Maybe | Never |
+| Discovery | `tools/list` (full schema) | `resources/list` (URIs + metadata) |
+| Identification | Name | URI |
+| Arguments | Free-form (validated by `inputSchema`) | URI template variables only |
+| Equivalent in your codebase | Function call | File / database row |
 
-Every tool file looks like this:
+When in doubt, both can carry the same data. The same APOD payload can ship as `get_apod` tool *or* as a `nasa://apod/{date}` resource — see the exercise. Picking depends on **how the LLM should think about it**: if the model should "decide to invoke this", it's a tool; if it should "consult the file", it's a resource.
 
-```ts
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+Many clients also surface resources differently in the UI — VSCode, for instance, lets the user paste resources into the chat as context, separate from the tool-call mechanism.
 
-export function register(server: McpServer): void {
-  server.registerTool("name", { /* config */ }, async (args) => {
-    /* handler */
-  });
-}
-```
+## Resource-by-resource walkthrough
 
-`tools/index.ts` imports each module and calls its `register`. Adding a new tool is two lines: a new file, and one line in `index.ts`.
-
-This is the same pattern we'll use for resources (step 04) and prompts (step 05) — each will get its own subdirectory with the same shape.
-
-## Tool-by-tool walkthrough
-
-### `image-search.ts` — search + multi-image responses
+### `missions.ts` — static
 
 ```ts
-inputSchema: {
-  query: z.string().min(1),
-  media_type: z.enum(["image", "video", "audio"]).optional(),
-  year_start: z.string().regex(/^\d{4}$/).optional(),
-  year_end: z.string().regex(/^\d{4}$/).optional(),
-}
-```
-
-**`z.enum()`** validates against a fixed set of strings. The JSON Schema generated includes the enum values, so the LLM picks from them — it won't hallucinate "music" as a media type.
-
-**Different base URL.** NASA's Image Library lives at `images-api.nasa.gov`, not `api.nasa.gov`, and doesn't require an API key. The client has a separate `searchImages` function so the URL/auth difference is invisible to the tool layer.
-
-**Multiple images, capped.** Search results can have 100+ items per page. We list the top 10 in text and embed only the first 3 as image content blocks — base64 inflation makes huge responses awkward for clients to handle.
-
-```ts
-const imageFetches = await Promise.all(
-  items.slice(0, MAX_EMBEDDED_IMAGES).map(async (item) => { /* fetch + base64 */ }),
+server.registerResource(
+  "missions",
+  "nasa://missions",
+  { title: "...", description: "...", mimeType: "application/json" },
+  async (uri) => ({
+    contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(...) }],
+  }),
 );
 ```
 
-`Promise.all` parallelises the image fetches. If one fails it returns null and gets filtered out — best-effort.
+Static resources use a **plain URI string** as the second argument. `resources/list` will include them automatically — the SDK lists every static resource registered.
 
-### `near-earth-objects.ts` — date ranges + outputSchema
+The body of the response is `{ contents: [...] }` where each entry has:
+- `uri` — typically echo back the request URI
+- `mimeType` — content type
+- One of `text` or `blob` — UTF-8 string or base64 binary
+
+The data here is hand-curated: 10 well-known NASA missions. Pure JSON, no I/O.
+
+### `image-by-id.ts` — templated, no listing
 
 ```ts
-const days = (endMs - startMs) / 86_400_000;
-if (days > MAX_RANGE_DAYS - 1) {
-  return toolError(new Error(`Date range too large ...`));
-}
+server.registerResource(
+  "image-by-id",
+  new ResourceTemplate("nasa://images/{nasa_id}", { list: undefined }),
+  { title: "...", description: "...", mimeType: "application/json" },
+  async (uri, { nasa_id }) => { /* fetch */ },
+);
 ```
 
-We **enforce NASA's 7-day window server-side** before making the API call. Failing fast saves a round-trip and gives a better error message than NASA's raw response.
+The second argument is a **`ResourceTemplate`**. The URI pattern uses [RFC 6570](https://datatracker.ietf.org/doc/html/rfc6570) syntax — `{nasa_id}` is a variable. The handler signature gets a second arg with the parsed variables.
 
-#### `outputSchema` and `structuredContent`
+**`list: undefined` is deliberate**, not lazy. The Image Library has ~140k items; listing them isn't useful to a client and would explode `resources/list` responses. The SDK requires you to pass the field explicitly so you can't accidentally forget to provide a list.
 
-This tool declares an `outputSchema` and returns `structuredContent`:
+> Discovery for this resource is via the `search_nasa_images` tool — once the LLM has a `nasa_id`, it constructs the URI `nasa://images/PIA07081` and reads it. Tools and resources cooperate.
+
+The handler combines two upstream calls (`/search?nasa_id=` for metadata + `/asset/` for asset URLs) via `Promise.all` and returns one merged JSON document.
+
+### `epic-by-date.ts` — templated WITH listing
 
 ```ts
-outputSchema: {
-  total_count: z.number().int(),
-  hazardous_count: z.number().int(),
-  largest_diameter_m: z.number(),
-  closest_object: z.object({...}).nullable(),
-},
-// ...
-return {
-  content: [{ type: "text", text: humanReadableSummary }],
-  structuredContent: {
-    total_count: feed.element_count,
-    hazardous_count: hazardousCount,
-    /* ... */
+new ResourceTemplate("nasa://epic/{date}", {
+  list: async () => {
+    const dates = await getEpicAvailableDates();
+    const recent = dates.slice(0, 7);
+    return {
+      resources: recent.map(date => ({
+        uri: `nasa://epic/${date}`,
+        name: `EPIC ${date}`,
+        description: `EPIC full-disk Earth imagery captured on ${date} (UTC).`,
+        mimeType: "application/json",
+      })),
+    };
   },
-};
+}),
 ```
 
-Why both `content` and `structuredContent`?
+When listing makes sense, the `list` callback returns a **concrete set of URIs** — here, the 7 most recent dates that have EPIC imagery. A client showing a resource picker can populate it directly without calling NASA itself.
 
-| Field | Audience | Purpose |
-|---|---|---|
-| `content` | LLM (always) | Human-readable text the model reasons about |
-| `structuredContent` | Programmatic clients | Machine-parseable data with a schema, useful for chaining tool calls or rendering custom UI |
+The `list` callback is *just* for discovery. Reading still goes through the `read` callback below it, which fetches the actual EPIC data for that date.
 
-Clients that don't care about structured output ignore it. Clients that do (an agent that pipes NEO output into a charting tool, say) get a typed payload with no parsing.
+## How clients talk to resources
 
-The SDK validates `structuredContent` against `outputSchema` before sending — schema drift fails fast.
+Two JSON-RPC methods:
 
-## Error handling: three categories
+```jsonc
+// Discovery
+{ "method": "resources/list" }
+// → { "resources": [{ uri, name, description, mimeType }, ...],
+//     "resourceTemplates": [{ uriTemplate, name, description, mimeType }, ...] }
 
-| Error type | Origin | How we handle it |
-|---|---|---|
-| **Zod validation** | Bad arguments from the client | SDK auto-rejects — JSON-RPC error response. We don't write any code |
-| **Upstream API failure** | NASA returned 4xx/5xx | `toolError(err)` → `isError: true` content. The LLM sees the message and can adapt |
-| **Programmer bug** | We threw an unhandled exception | Bubbles up — the SDK turns it into a JSON-RPC error. The LLM call fails outright |
-
-The `toolError` helper in `src/util/tool-error.ts` is the bridge: catch in the handler, return as content. It special-cases `NasaApiError` to extract the HTTP status and body snippet.
-
-```ts
-let result;
-try {
-  result = await searchImages(args);
-} catch (err) {
-  return toolError(err);
-}
+// Read
+{ "method": "resources/read", "params": { "uri": "nasa://missions" } }
+// → { "contents": [{ uri, mimeType, text|blob }, ...] }
 ```
 
-This shape repeats across all three real tools — small enough to inline, consistent enough to recognise at a glance.
-
-## Annotations recap
-
-Each tool sets `annotations` thoughtfully:
-
-| Tool | `readOnlyHint` | `idempotentHint` | `openWorldHint` | Why |
-|---|---|---|---|---|
-| `ping` | ✅ | ✅ | ❌ | No I/O, just process state |
-| `get_apod` | ✅ | ✅ | ✅ | Calls external API, no side effects |
-| `search_nasa_images` | ✅ | ✅ | ✅ | Same |
-| `get_near_earth_objects` | ✅ | ✅ | ✅ | Same |
-
-A coding agent might use `openWorldHint` to ask the user before running. `readOnlyHint: false` would mean "this tool changes state" (e.g. a hypothetical `bookmark_apod` tool) — clients use it to require confirmation.
+A static URI shows up in `resources` directly. A template shows up in `resourceTemplates` and the client must construct the concrete URI before calling `resources/read`.
 
 ## Run and test
 
@@ -160,29 +128,39 @@ npm run typecheck
 npm run inspect
 ```
 
-Try in the Inspector:
+In the Inspector → **Resources** tab:
 
-1. **`search_nasa_images`** with `query: "hubble nebula"` — expect ~10 results with 3 embedded images.
-2. **`search_nasa_images`** with `query: "apollo", year_start: "1969", year_end: "1969"` — narrow date filter.
-3. **`search_nasa_images`** with `media_type: "screenshot"` — Zod rejects it (not in enum).
-4. **`get_near_earth_objects`** with `start_date: "2024-01-01"`, `end_date: "2024-01-03"` — see the structured content payload alongside the text.
-5. **`get_near_earth_objects`** with a 30-day range — server-side rejection before the API call.
+1. **`nasa://missions`** is listed under static resources. Click → see the JSON catalog.
+2. **`nasa://epic/{date}`** appears under templates *and* the `list` callback's recent-7 dates appear as ready-to-pick items.
+3. **`nasa://images/{nasa_id}`** appears under templates only (no `list`). Type `PIA07081` into the variable field and read it.
+4. Try a **bad nasa_id** — `nasa://images/THIS_DOES_NOT_EXIST`. The handler doesn't currently catch the error — it bubbles up as a JSON-RPC error. (See exercise 2.)
+
+Or pipe raw JSON-RPC:
+
+```bash
+printf '%s\n%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"nasa://missions"}}' \
+| timeout 10 node_modules/.bin/tsx src/server.ts 2>/dev/null
+```
 
 ## Exercise
 
-1. **Cap `page_size`** server-side at 10 in `search_nasa_images` (already done in our code — try raising it and watch the response balloon).
-2. **Add a `min_diameter_m` filter** to `get_near_earth_objects`. Filter the aggregation to objects above that size before computing counts.
-3. **Stretch**: convert `get_apod`'s response to also return `structuredContent` with `{ date, title, source_url, copyright? }`. Define the matching `outputSchema`.
+1. **Add `nasa://apod/{date}`** as a templated resource that mirrors the `get_apod` tool. Use it from the Inspector. Discuss in the room: when would you pick the resource over the tool?
+2. **Wrap resource reads in error handling.** Right now an invalid `nasa_id` throws and the client sees a JSON-RPC error. Catch the error and return a `contents: [{ ..., text: "Error: ..." }]` instead. (Resources don't have an `isError` flag — error reporting is via content.)
+3. **Stretch**: add a `complete` callback for `nasa://images/{nasa_id}` that hits the search API and returns autocomplete suggestions. We'll come back to completions in step 05.
 
 ## Common gotchas
 
-- **`outputSchema` requires `structuredContent`**. Once you declare the schema, every non-error result *must* include `structuredContent` matching it. Forgetting one half of the pair causes runtime validation errors.
-- **`structuredContent` doesn't replace `content`**. Always include human-readable text in `content` — many clients and most LLMs only look there.
-- **Image preview URLs.** NASA image library items expose multiple links (preview, original, captions). We pick `rel: "preview"` for embedding — usually a `~thumb` or `~small` JPEG, ideal for context windows. The original asset can be 10+ MB.
-- **Two base URLs.** `api.nasa.gov` for most endpoints (key required), `images-api.nasa.gov` for the image library (no key). Don't accidentally send your `api_key` to the latter.
+- **`list: undefined` is required, not optional**. Forgetting it is a TypeScript error — the SDK forces you to make the choice deliberately.
+- **`list` returns concrete URIs, not patterns**. `resources/list` enumerates *resources*; templates are advertised separately under `resourceTemplates` in the same response.
+- **Resources don't have `isError`**. Throwing produces a JSON-RPC error response. To report a "soft" failure, return a content block with the error text and a non-error mimeType. There's less convention here than in tools.
+- **URI scheme is yours to invent**. We use `nasa://` because it's specific and unlikely to clash with `file://`, `http://`, etc. Pick something clearly namespaced for your domain.
 
 ## Next
 
 ```bash
-git checkout 04-resources
+git checkout 05-prompts
 ```
