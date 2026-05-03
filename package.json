@@ -13,11 +13,13 @@
     "dev": "tsx src/server.ts",
     "start:dev": "tsx watch src/server.ts",
     "inspect": "npx -y @modelcontextprotocol/inspector tsx src/server.ts",
+    "test:trace": "tsx scripts/test-trace.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
     "dotenv": "^16.4.5",
+    "langfuse": "^3.38.20",
     "zod": "^3.23.8"
   },
   "devDependencies": {

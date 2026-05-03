@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getApod } from "../nasa/client.js";
 import { toolError } from "../util/tool-error.js";
+import { instrumentTool } from "../util/langfuse.js";
 
 export function register(server: McpServer): void {
   server.registerTool(
@@ -28,7 +29,7 @@ export function register(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    async ({ date, hd }) => {
+    instrumentTool("get_apod", async ({ date, hd }) => {
       let apod;
       try {
         apod = await getApod({ date, hd });
@@ -72,6 +73,6 @@ export function register(server: McpServer): void {
       }
 
       return { content };
-    },
+    }),
   );
 }

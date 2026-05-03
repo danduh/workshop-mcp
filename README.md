@@ -1,108 +1,172 @@
-# Step 05 — Prompts (with completions)
+# Step 06 — Observability with Langfuse (+ progress + cancellation)
 
-> **You are on branch `05-prompts`.** When you finish this step, run `git checkout 06-observability` to continue.
+> **You are on branch `06-observability`.** When you finish this step, run `git checkout 07-http-transport` to continue.
 > The master plan lives in [WORKSHOP.md](./WORKSHOP.md).
 
 ## Learning objectives
 
 By the end of this step you will:
 
-- Understand what an MCP **prompt** is — and how it differs from tools and resources
-- Have shipped three prompts that together cover **simple text**, **server-side data fetching**, and **autocompletion**
-- Know how the `completable()` helper makes argument fields autocomplete in clients
-- Know when a prompt is the right primitive vs. a tool vs. a resource
+- Understand why **production MCP observability lives outside the protocol**, not in `notifications/message`
+- Have shipped a **Langfuse-instrumented server** with traces per tool call and child spans per upstream API request
+- Use **`AsyncLocalStorage`** to propagate trace context across async boundaries without plumbing it through every function
+- Know how to **respect cancellation** in long-running tools and emit **progress** the client can render
+
+## Why Langfuse, not MCP-native logging?
+
+MCP has a built-in `notifications/message` channel — useful for **client-facing logs** (showing log lines in the IDE in real time, filterable by level). It is **not** an observability platform: there's no search, no aggregation, no retention, no cost/latency dashboards, no replay.
+
+For production telemetry you want a real platform. We use Langfuse:
+
+| Concern | MCP `notifications/message` | Langfuse |
+|---|---|---|
+| Audience | The user, in their IDE | The operator, on a dashboard |
+| Persistence | None — ephemeral | Searchable, retained |
+| Structure | Free-form text | Trace → span → trace metadata, with timing and IO |
+| LLM-aware | No | Yes — generations, tokens, costs |
+| Replay | No | Full request/response replay |
+
+We dropped the MCP-native logger in this step. **Progress and cancellation stay** — those are protocol-level UX features, not observability, and Langfuse can't replace them.
 
 ## What's new in this branch
 
 ```
-src/data/missions.ts             ← extracted from src/resources/missions.ts; now a shared source of truth
-src/resources/missions.ts        ← imports from data/missions
-src/prompts/
-├── index.ts                     ← registerAllPrompts(server)
-├── explain-apod.ts              ← fetches APOD, returns user message + image
-├── asteroid-briefing.ts         ← fetches NEO data, returns formatted briefing prompt
-└── compare-missions.ts          ← uses completable() for autocomplete on both args
-src/server.ts                    ← also calls registerAllPrompts(server)
+src/util/langfuse.ts          ← NEW: Langfuse client + AsyncLocalStorage + instrumentTool helper
+src/util/logger.ts            ← REMOVED: replaced by Langfuse
+src/nasa/client.ts            ← every fetch becomes a child span of the active trace
+src/server.ts                 ← graceful shutdown calls langfuse.shutdownAsync()
+src/tools/*.ts                ← every tool handler wrapped with instrumentTool("name", fn)
+.env.example                  ← LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST
+package.json                  ← + langfuse@3.x
 ```
 
-## Three primitives, three jobs
+## Setup
 
-| Primitive | Initiated by | Purpose |
-|---|---|---|
-| **Tool** | The model | "Do something — call this function and use the result" |
-| **Resource** | The user (typically) | "Here's a file/document; consider it as context" |
-| **Prompt** | The user | "Run this saved-conversation template, with these arguments" |
-
-A prompt is essentially a **server-authored conversation seed**. The user picks `compare_missions(Hubble, JWST)` from a slash-menu in their client; the server expands that into the actual messages that get sent to the model. The model never invents prompts on its own.
-
-In VSCode/Cursor: prompts show up as slash commands or in a picker. In Claude Desktop: same idea — the user chooses a prompt by name and fills in arguments.
-
-## Prompt-by-prompt walkthrough
-
-### `explain_apod_for_kids` — server-side data + image embedding
-
-```ts
-async ({ date }) => {
-  const apod = await getApod({ date });
-  const messages = [{ role: "user", content: { type: "text", text: `I'm 10 years old. ...` } }];
-  if (apod.media_type === "image") {
-    // fetch + base64; push as { type: "image", data, mimeType }
-  }
-  return { description: `APOD for ${apod.date}`, messages };
-}
+```bash
+# 1. Sign up — free tier at https://cloud.langfuse.com (or use a self-hosted instance)
+# 2. Create a project, copy the public + secret keys.
+# 3. Add to .env:
+#      LANGFUSE_PUBLIC_KEY=pk-lf-…
+#      LANGFUSE_SECRET_KEY=sk-lf-…
+#      LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or us.cloud.langfuse.com / your self-host
 ```
 
-Key idea: **the server does the fetching, the model gets the result inline**. The user picks the prompt; the server returns a `messages` array with the explanation text and (when available) the picture itself. By the time the model sees the message, all the context is already there.
+The code accepts `LANGFUSE_BASE_URL`, `LANGFUSE_BASEURL` (SDK default), and `LANGFUSE_HOST` — paste from any source.
 
-This is the prompt pattern at its most useful — saving the user from a multi-step "fetch, then ask" dance.
+If keys aren't set, the server logs `[langfuse] keys not set in .env — traces will not be sent` on startup and runs unchanged. If keys are set, you'll see `[langfuse] enabled — baseUrl=…` instead.
 
-### `asteroid_week_briefing` — a structured table in the prompt
+### Verify your setup before running the server
 
-```ts
-const tableHeader = "| date | object | miss (km) | speed (km/s) | max ⌀ (m) | hazardous |";
-const tableSep = "|---|---|---|---|---|---|";
-const tableBody = top.map(r => `| ${r.date} | ${r.name} | ... |`).join("\n");
+```bash
+npm run test:trace
 ```
 
-The handler aggregates the NEO feed into a Markdown table sorted by miss distance. The model gets clean, scannable data plus an instruction template specifying the four-paragraph briefing format.
+This script (in `scripts/test-trace.ts`) bypasses MCP entirely — it just creates one Langfuse trace with a child span and flushes. Useful for confirming your keys + base URL are correct *without* the MCP layer in the way. After it prints `✓ trace shipped`, refresh Langfuse → look for `workshop-mcp:test-trace`.
 
-This pattern shows up constantly in production prompts: **fetch raw data, transform into a model-friendly format, package with explicit formatting instructions.**
+## The instrumentation layer — `src/util/langfuse.ts`
 
-### `compare_missions` — autocompletion with `completable()`
+Three primitives:
 
 ```ts
-import { completable } from "@modelcontextprotocol/sdk/server/completable.js";
-import { suggestMissionNames } from "../data/missions.js";
+const langfuse = new Langfuse({ publicKey, secretKey, baseUrl });
+const parentStore = new AsyncLocalStorage<LangfuseTraceClient | LangfuseSpanClient>();
 
-const missionNameArg = completable(
-  z.string().describe("Mission name. Autocompletes against the missions catalog."),
-  async (partial) => suggestMissionNames(partial ?? ""),
+// 1. Wrap a tool handler so every call becomes a trace.
+export function instrumentTool(name, handler) { /* ... */ }
+
+// 2. Read the active trace/span from anywhere.
+export function currentParent() { return parentStore.getStore(); }
+
+// 3. Flush + close on shutdown.
+export async function shutdown() { await langfuse?.shutdownAsync(); }
+```
+
+### `AsyncLocalStorage` — why?
+
+Every NASA fetch needs to attach as a child span of "the trace this tool call started". We could plumb the trace through every function call, but that pollutes signatures and breaks utility libraries. Node's `AsyncLocalStorage` solves it: store the trace once at the top of the async tree, read it from anywhere underneath.
+
+```ts
+return parentStore.run(trace, async () => {
+  // Anything in here, no matter how deeply nested, can call currentParent() and get this trace
+  await getApod(args);  // NASA fetch inside picks it up automatically
+});
+```
+
+This is the same pattern OpenTelemetry uses for context propagation — small, idiomatic, no magic.
+
+### `instrumentTool` — one wrap per tool
+
+```ts
+server.registerTool(
+  "ping",
+  config,
+  instrumentTool("ping", async () => ({ /* ... */ })),
 );
+```
 
-argsSchema: {
-  mission_a: missionNameArg,
-  mission_b: missionNameArg,
+The wrapper:
+
+1. Starts a `langfuse.trace({ name: "tool:ping", input: args })`
+2. Runs the handler inside `parentStore.run(trace, ...)`
+3. Updates the trace with the result on success, or marks it as an error on `isError: true` / thrown exception
+4. Returns the original result unchanged
+
+If Langfuse isn't configured, `instrumentTool` is the identity function — zero overhead.
+
+## NASA fetches as child spans — `src/nasa/client.ts`
+
+```ts
+async function fetchJson<T>(url, label, options): Promise<T> {
+  const span = currentParent()?.span({
+    name: `fetch:${label}`,
+    input: { method: "GET", url: redact(url) },
+  });
+
+  try {
+    const res = await fetch(url, { signal: options.signal });
+    // …
+    span?.end({ output: { status: res.status, duration_ms } });
+    return data;
+  } catch (err) {
+    span?.end({ level: "ERROR", statusMessage: err.message });
+    throw err;
+  }
 }
 ```
 
-`completable(schema, completer)` wraps a Zod schema with a completion callback. When a client calls the `completion/complete` JSON-RPC method against that argument with a partial value (e.g. `"hub"`), the SDK calls our `suggestMissionNames("hub")` and ships the result back.
+Three things to notice:
 
-The result: in a UI that supports completions, typing in the `mission_a` field pops up a list filtered by what the user has typed. **No round-trip to the model** — the suggestions come straight from the server.
-
-Single source of truth: both the `nasa://missions` resource and the `compare_missions` prompt import from `src/data/missions.ts`. Adding a mission updates both at once.
-
-## When to choose a prompt
-
-If the workflow is...
-
-| Pattern | Reach for |
+| | Why |
 |---|---|
-| "I want the model to look this up itself" | **Tool** |
-| "Here's reference data the model should know about" | **Resource** |
-| "I do this same multi-step workflow over and over" | **Prompt** |
-| "The model needs both data and instructions on how to format its response" | **Prompt** |
+| **`currentParent()?.span(...)`** | `?.` lets the same code run with or without an active trace, and with or without Langfuse configured |
+| **`redact(url)`** | The `api_key` query param shouldn't end up in your trace inputs — strip it before logging |
+| **`span?.end(...)` in both branches** | Langfuse spans are open until you call `end`. Forgetting on the error path leaks open spans |
 
-A prompt is a *workflow*. A tool is a *function*. A resource is a *file*.
+## Progress + cancellation — same as before
+
+`get_neo_history` still:
+
+- Sends `notifications/progress` between weekly chunks (so the IDE shows a progress bar)
+- Checks `extra.signal.aborted` in the loop
+- Passes `extra.signal` to `getNeoFeed`, which forwards to `fetch`
+
+These are **protocol features for the client**, not observability for the operator. Both stay regardless of which telemetry platform you pick.
+
+## Graceful shutdown — flushing the buffer
+
+```ts
+async function gracefulExit(signal): Promise<void> {
+  console.error(`[workshop-mcp] ${signal} — flushing telemetry`);
+  try { await shutdownLangfuse(); } catch (err) { /* … */ }
+  process.exit(0);
+}
+process.on("SIGINT", () => void gracefulExit("SIGINT"));
+process.on("SIGTERM", () => void gracefulExit("SIGTERM"));
+```
+
+Langfuse buffers events and flushes in batches. If the process exits without `flushAsync` / `shutdownAsync`, in-flight traces are lost. Stdio clients (Inspector, IDEs) usually send SIGTERM before killing — these handlers catch the window.
+
+> Caveat: stdio servers running under an IDE may be SIGKILL'd if shutdown takes too long. For guaranteed delivery in a hot environment, run over HTTP (step 07) where you control the lifecycle.
 
 ## Run and test
 
@@ -111,38 +175,42 @@ npm run typecheck
 npm run inspect
 ```
 
-In the Inspector → **Prompts** tab:
+In Inspector, run any tool and then open Langfuse:
 
-1. **`explain_apod_for_kids`** — leave `date` blank for today, or try `2024-01-01`. See the user message and (when applicable) the embedded image.
-2. **`asteroid_week_briefing`** with `start_date: "2024-01-01"` — see the assembled Markdown table and instruction template.
-3. **`compare_missions`** — start typing `hub` in `mission_a` and watch the autocomplete suggest "Hubble Space Telescope". Pick "Hubble Space Telescope" and "James Webb Space Telescope" and see the comparison prompt expand.
-4. **`compare_missions`** with `mission_a: "made-up"` — see the graceful fallback message listing the catalog.
+1. **`ping`** — should appear as a one-span trace named `tool:ping`.
+2. **`get_apod`** with `date: "2024-01-01"` — `tool:get_apod` trace with two child spans: `fetch:NASA API` (the JSON call) and possibly the inner image fetch (if you choose to instrument it — exercise 1).
+3. **`get_neo_history`** with `start_date: "2024-01-01", num_weeks: 3` — one trace, three sequential `fetch:NASA API` spans, each with `duration_ms` in its output.
+4. **Cancel mid-run** — the in-flight span ends with `level: "ERROR"` and `statusMessage: "..."`.
 
-Or pipe raw JSON-RPC for `completion/complete`:
+Or pipe raw JSON-RPC and check the Langfuse dashboard:
 
 ```bash
 printf '%s\n%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1.0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"compare_missions"},"argument":{"name":"mission_a","value":"vo"}}}' \
-| timeout 10 node_modules/.bin/tsx src/server.ts 2>/dev/null | tail -1 | jq '.result.completion.values'
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_apod","arguments":{"date":"2024-01-01"}}}' \
+| timeout 30 node_modules/.bin/tsx src/server.ts 2>/dev/null
 ```
+
+Wait ~5 seconds for the buffer to flush, refresh Langfuse → you'll see `tool:get_apod` with its child fetch span.
 
 ## Exercise
 
-1. **Add a `style` argument** to `explain_apod_for_kids` with completions (`enum: ["formal", "casual", "rhyming"]`) and have the prompt vary the instruction wording. Use `completable(z.string(), ...)` with a fixed list.
-2. **Make `asteroid_week_briefing`'s `start_date` argument completable** — suggest the last 7 days. Use `new Date()` to compute them.
-3. **Stretch**: add a `prompts/list_changed` notification path. Hint: the SDK's `RegisteredPrompt` exposes `enable()` / `disable()` — toggle one and watch the client refetch the prompt list.
+1. **Wrap `get_apod`'s inner image fetch** in a Langfuse span. Hint: `currentParent()?.span({ name: "fetch:apod-image", input: { url } })`.
+2. **Add a `metadata` field** on the root trace with the user's identity. (Spoiler: there's no auth yet — that's step 08. For now, log the request id.)
+3. **Score a tool result.** Langfuse traces support `trace.score({ name, value })`. Add a heuristic score on `get_neo_history` — e.g., score 1.0 if cancellation worked cleanly, 0.0 if the run completed despite a cancel signal.
+4. **Stretch**: instrument resources and prompts too. The pattern is the same — wrap their callbacks in a function that creates a trace.
 
 ## Common gotchas
 
-- **Prompt arguments are strings**. The MCP spec restricts them to string types — Zod numbers, booleans, etc. don't translate. Validate the *content* of the string (regex, parsing) inside the handler.
-- **Prompts can't return `isError`**. They produce messages. If something goes wrong, return a user message that explains the problem (see the unknown-mission fallback in `compare_missions`).
-- **Completions are NOT validation**. A completer can suggest values but the user is free to type anything. Always re-validate inside the prompt handler — that's why we have `findMission` lookup.
-- **The `completable()` import path**. It's `@modelcontextprotocol/sdk/server/completable.js`, not `/server` proper. The wildcard subpath `./*` in the SDK's exports map is what makes this work.
+- **`AsyncLocalStorage` and event handlers.** ALS context is preserved across `await`, but if you stash a callback into a `setTimeout` or attach a listener, the context is captured at *registration* time, not call time. Usually fine; occasionally surprising.
+- **Forgetting to `.end()` a span.** It stays open in Langfuse, looking like a hung operation. Always `span?.end(...)` in both success and error paths — wrap with try/finally if the logic gets complex.
+- **`api_key` in trace inputs.** Treat the whole `URL.searchParams` as untrusted from a leak-perspective. The `redact()` helper in `client.ts` is the pattern.
+- **Stdio + flush.** If the parent IDE kills the child fast, traces in the buffer never ship. SIGTERM handlers help but aren't a guarantee. HTTP (step 07) is more controllable.
+- **Cost.** Langfuse Cloud free tier covers basic workshop use. For production, watch the trace volume — every fetch is a span.
 
 ## Next
 
 ```bash
-git checkout 06-observability
+git checkout 07-http-transport
 ```

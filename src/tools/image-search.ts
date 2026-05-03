@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { searchImages, type ImageSearchItem } from "../nasa/client.js";
 import { toolError } from "../util/tool-error.js";
+import { instrumentTool } from "../util/langfuse.js";
 
 const MAX_RESULTS_LISTED = 10;
 const MAX_EMBEDDED_IMAGES = 3;
@@ -42,7 +43,7 @@ export function register(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    async ({ query, media_type, year_start, year_end }) => {
+    instrumentTool("search_nasa_images", async ({ query, media_type, year_start, year_end }) => {
       let response;
       try {
         response = await searchImages({
@@ -108,7 +109,7 @@ export function register(server: McpServer): void {
       }
 
       return { content };
-    },
+    }),
   );
 }
 

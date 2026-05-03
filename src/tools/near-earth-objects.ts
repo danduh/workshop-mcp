@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getNeoFeed, type NearEarthObject } from "../nasa/client.js";
 import { toolError } from "../util/tool-error.js";
+import { instrumentTool } from "../util/langfuse.js";
 
 const MAX_RANGE_DAYS = 7; // NASA's hard limit on /neo/rest/v1/feed
 
@@ -51,7 +52,7 @@ export function register(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    async ({ start_date, end_date }) => {
+    instrumentTool("get_near_earth_objects", async ({ start_date, end_date }) => {
       const startMs = Date.parse(start_date);
       const endMs = Date.parse(end_date);
       if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
@@ -133,6 +134,6 @@ export function register(server: McpServer): void {
         content: [{ type: "text", text }],
         structuredContent,
       };
-    },
+    }),
   );
 }

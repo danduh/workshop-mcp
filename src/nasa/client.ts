@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { currentParent } from "../util/langfuse.js";
 
 const BASE_URL = "https://api.nasa.gov";
 const IMAGES_BASE_URL = "https://images-api.nasa.gov";
@@ -31,9 +32,14 @@ export class NasaApiError extends Error {
  *   - drops `undefined` params (so optional Zod fields don't become "undefined" strings)
  *   - throws `NasaApiError` for non-2xx
  */
+export interface FetchOptions {
+  signal?: AbortSignal;
+}
+
 export async function nasaFetch<T>(
   path: string,
   params: Record<string, string | number | boolean | undefined> = {},
+  options: FetchOptions = {},
 ): Promise<T> {
   const url = new URL(path, BASE_URL);
   url.searchParams.set("api_key", API_KEY);
@@ -42,20 +48,55 @@ export async function nasaFetch<T>(
       url.searchParams.set(key, String(value));
     }
   }
-  return fetchJson<T>(url, "NASA API");
+  return fetchJson<T>(url, "NASA API", options);
 }
 
-async function fetchJson<T>(url: URL, label: string): Promise<T> {
-  const res = await fetch(url);
+async function fetchJson<T>(url: URL, label: string, options: FetchOptions = {}): Promise<T> {
+  const start = Date.now();
+
+  // If a tool trace is active, attach this fetch as a child span. Otherwise no-op.
+  const span = currentParent()?.span({
+    name: `fetch:${label}`,
+    input: { method: "GET", url: redact(url) },
+  });
+
+  let res: Response;
+  try {
+    res = await fetch(url, { signal: options.signal });
+  } catch (err) {
+    span?.end({
+      level: "ERROR",
+      statusMessage: err instanceof Error ? err.message : String(err),
+      output: { duration_ms: Date.now() - start },
+    });
+    throw err;
+  }
+
+  const duration_ms = Date.now() - start;
   if (!res.ok) {
     const body = await res.text().catch(() => "");
+    span?.end({
+      level: "WARNING",
+      statusMessage: `${res.status} ${res.statusText}`,
+      output: { status: res.status, duration_ms, body_preview: body.slice(0, 200) },
+    });
     throw new NasaApiError(
       `${label} ${res.status} ${res.statusText} for ${url.pathname}`,
       res.status,
       body,
     );
   }
-  return (await res.json()) as T;
+
+  const data = (await res.json()) as T;
+  span?.end({ output: { status: res.status, duration_ms } });
+  return data;
+}
+
+/** Strip the api_key query param so it doesn't end up in trace inputs. */
+function redact(url: URL): string {
+  const u = new URL(url);
+  if (u.searchParams.has("api_key")) u.searchParams.set("api_key", "***");
+  return u.toString();
 }
 
 // ---------------------------------------------------------------------------
@@ -217,9 +258,9 @@ export interface NeoFeedResponse {
   near_earth_objects: Record<string, NearEarthObject[]>;
 }
 
-export async function getNeoFeed(args: {
-  start_date: string;
-  end_date: string;
-}): Promise<NeoFeedResponse> {
-  return nasaFetch<NeoFeedResponse>("/neo/rest/v1/feed", args);
+export async function getNeoFeed(
+  args: { start_date: string; end_date: string },
+  options: FetchOptions = {},
+): Promise<NeoFeedResponse> {
+  return nasaFetch<NeoFeedResponse>("/neo/rest/v1/feed", args, options);
 }

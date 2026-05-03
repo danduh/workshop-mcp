@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { instrumentTool } from "../util/langfuse.js";
 
 export function register(server: McpServer): void {
   server.registerTool(
@@ -14,13 +15,13 @@ export function register(server: McpServer): void {
         openWorldHint: false,
       },
     },
-    async () => ({
+    instrumentTool("ping", async () => ({
       content: [
         {
           type: "text",
           text: `pong @ ${new Date().toISOString()} (uptime ${process.uptime().toFixed(1)}s)`,
         },
       ],
-    }),
+    })),
   );
 }

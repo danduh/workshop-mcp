@@ -3,6 +3,7 @@ import * as ping from "./ping.js";
 import * as apod from "./apod.js";
 import * as imageSearch from "./image-search.js";
 import * as nearEarthObjects from "./near-earth-objects.js";
+import * as neoHistory from "./neo-history.js";
 
 /**
  * Register every tool the server exposes.
@@ -16,4 +17,5 @@ export function registerAllTools(server: McpServer): void {
   apod.register(server);
   imageSearch.register(server);
   nearEarthObjects.register(server);
+  neoHistory.register(server);
 }
