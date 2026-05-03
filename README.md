@@ -1,224 +1,204 @@
-# Step 08 — Bearer-token auth + tool gating
+# Step 09 — Advanced: sampling, elicitation, roots
 
-> **You are on branch `08-auth`.** When you finish this step, run `git checkout 09-advanced` to continue.
+> **You are on branch `09-advanced`.** When you finish this step, run `git checkout 10-production` to continue.
 > The master plan lives in [WORKSHOP.md](./WORKSHOP.md).
 
 ## Learning objectives
 
 By the end of this step you will:
 
-- Have **HTTP-only bearer-token auth** wired through Express middleware
-- Understand how `req.auth` flows into tool handlers as `extra.authInfo`
-- Know how to **gate tools by tier** with a single helper, without touching the registration code
-- Have a `whoami` tool that proves identity propagation works
-- See **Langfuse traces tagged with the authenticated user**
-
-## Why bearer (and not OAuth)?
-
-The MCP spec ships an OAuth 2.1 profile for HTTP transport — the right choice when you're publishing an MCP server to anonymous users. But in production we usually need something more pragmatic:
-
-> **The bearer token represents user identity in a system you already trust.** Your front-end has already authenticated the user; all you need is to forward that identity to the MCP server, and from there potentially out to upstream APIs.
-
-This is the pattern in this step: token in `Authorization: Bearer ...`, validated against an allowlist (would be a JWT verifier or a database lookup in production), and the resolved identity flows downstream as `AuthInfo`. OAuth's full handshake is overkill for this.
+- Have used **sampling** to ask the client's LLM to do work, instead of bringing your own model
+- Have used **elicitation** to interrupt a tool and ask the user a yes/no before continuing
+- Have used **roots** to write to the filesystem within boundaries the client declared
+- Understand why these three primitives exist — and what kind of MCP server you can build *only* with them
 
 ## What's new in this branch
 
 ```
-src/auth/
-├── tokens.ts              ← parse WORKSHOP_TOKENS env, lookup function
-├── middleware.ts          ← Express bearer middleware → req.auth (SDK AuthInfo shape)
-└── require-tier.ts        ← tool-side helper for tier checks
-src/tools/whoami.ts        ← NEW — reports the active identity
-src/tools/near-earth-objects.ts ← gated: requires premium
-src/tools/neo-history.ts   ← gated: requires premium
-src/server-http.ts         ← bearerAuth mounted on /mcp routes
-.env.example               ← WORKSHOP_TOKENS with sample tokens
+src/tools/summarize-apod.ts        ← NEW: sampling — calls back to the client's LLM
+src/tools/save-apod.ts             ← NEW: roots — writes APOD inside a client-declared dir
+src/tools/neo-history.ts           ← UPDATED: elicits confirmation when num_weeks > 4
+src/tools/index.ts                 ← registers both new tools
 ```
 
-`src/server.ts` (stdio) is **unchanged** — stdio stays unauthenticated by design.
+These three are MCP's **bidirectional** features. Up to now everything has been client-asks-server; now the server asks the client.
 
-## Setup
-
-Add tokens to your `.env`:
-
-```bash
-WORKSHOP_TOKENS=workshop-basic:alice:basic,workshop-premium:bob:premium
-```
-
-Format is `token:user:tier`, comma-separated. Tier is `basic` or `premium`. The token is the secret value the client sends in `Authorization: Bearer …`; the user and tier are what the server resolves it to.
-
-If `WORKSHOP_TOKENS` is empty, the server still starts but every HTTP request returns 401.
-
-## How auth flows end-to-end
+## The mental model
 
 ```
-client                 Express                 SDK transport            tool handler
-  │                       │                         │                        │
-  │ POST /mcp             │                         │                        │
-  │ Authorization: Bearer │                         │                        │
-  │ workshop-premium      │                         │                        │
-  ├──────────────────────▶│                         │                        │
-  │                       │ bearerAuth():           │                        │
-  │                       │   parse header          │                        │
-  │                       │   lookupToken()         │                        │
-  │                       │   req.auth = AuthInfo{} │                        │
-  │                       ├────────────────────────▶│                        │
-  │                       │                         │ handleRequest(req,…)   │
-  │                       │                         │ reads req.auth         │
-  │                       │                         ├───────────────────────▶│
-  │                       │                         │                        │ extra.authInfo
-  │                       │                         │                        │ requireTier(…)
+              client                    server
+                │                         │
+   ┌────────────┤   tools/call            │  ◄─ tool/resource/prompt requests (everything before now)
+   │            ├────────────────────────▶│
+   │            │                         │
+   │            │   sampling/createMessage│  ◄─ server asks the client's LLM to generate text
+   │            │◀────────────────────────┤
+ server-      ┐ │   message               │
+ initiated   ─┤ ├────────────────────────▶│
+             ┘ │                         │
+   │            │   elicitation/create    │  ◄─ server asks the user a question via the client's UI
+   │            │◀────────────────────────┤
+   │            │   { action, content }   │
+   │            ├────────────────────────▶│
+   │            │                         │
+   │            │   roots/list            │  ◄─ server asks for the directories it's allowed to touch
+   └────────────│◀────────────────────────┤
+                │   { roots: [...] }      │
+                ├────────────────────────▶│
 ```
 
-The SDK's `StreamableHTTPServerTransport` natively reads `req.auth` and propagates it as `extra.authInfo` in every handler. We don't need an `AsyncLocalStorage` here — the SDK's already done the plumbing.
-
-## The middleware (`src/auth/middleware.ts`)
+## 1. Sampling — `summarize_apod`
 
 ```ts
-export function bearerAuth(req: Request, res: Response, next: NextFunction): void {
-  const match = (req.header("authorization") ?? "").match(/^Bearer\s+(.+)$/i);
-  if (!match) { res.status(401).set("WWW-Authenticate", "...").json({...}); return; }
+const result = await extra.sendRequest({
+  method: "sampling/createMessage",
+  params: {
+    messages: [{ role: "user", content: { type: "text", text: "Summarize this APOD ..." } }],
+    systemPrompt: "You are a science writer. Be concise and concrete.",
+    maxTokens: 200,
+    temperature: 0.3,
+  }
+}, CreateMessageResultSchema);
+```
 
-  const info = lookupToken(match[1]!);
-  if (!info) { res.status(401).set("WWW-Authenticate", "...invalid_token").json({...}); return; }
+The **server requests inference**. The **client provides** it: picks the model, optionally asks the user to approve, runs the LLM, returns the message. The server never sees an API key.
 
-  (req as Request & { auth?: AuthInfo }).auth = {
-    token: info.token,
-    clientId: info.user,
-    scopes: [`tier:${info.tier}`],
-    extra: { tier: info.tier },
-  };
-  next();
+This inverts the typical direction. It's the answer to "I want to ship an MCP server that needs an LLM, but I don't want to bake in OpenAI/Anthropic credentials". Push the model choice (and the cost) to the user.
+
+| | Without sampling | With sampling |
+|---|---|---|
+| API keys | Server holds them | Client holds them |
+| Model choice | Server pins | User picks (in the client's settings) |
+| Cost | Server pays | User pays |
+| Approval | Implicit | Client can require user click-through (Inspector does) |
+
+**Compatibility**: most modern MCP clients support sampling — Inspector, VSCode, Cursor, Claude Desktop. If a client doesn't, our tool returns a clear error.
+
+## 2. Elicitation — `get_neo_history` confirmation
+
+In step 06 we built `get_neo_history` with progress + cancellation. In step 08 we gated it behind `premium`. Now: ask the user before we run an expensive multi-week fetch.
+
+```ts
+if (num_weeks > 4) {
+  const elicit = await extra.sendRequest({
+    method: "elicitation/create",
+    params: {
+      message: `This will fetch ${num_weeks} weeks of NEO data — that's ${num_weeks} chained calls to NASA. Proceed?`,
+      requestedSchema: {
+        type: "object",
+        properties: {
+          confirmed: {
+            type: "boolean",
+            title: "Proceed with multi-week fetch?",
+            description: `${num_weeks} sequential NASA calls; could take 10+ seconds.`,
+            default: false,
+          },
+        },
+      },
+    },
+  }, ElicitResultSchema);
+  if (elicit.action !== "accept" || elicit.content?.confirmed !== true) {
+    return toolError(new Error(`User ${elicit.action}ed the ${num_weeks}-week fetch.`));
+  }
 }
 ```
 
-Three details worth highlighting:
+The client renders the `requestedSchema` as a form, shows the user, and returns one of `{ action: "accept" | "decline" | "cancel", content }`. Three terminal states:
 
-| Detail | Why |
+| `action` | Meaning |
 |---|---|
-| **`WWW-Authenticate` on 401** | RFC 6750 says auth-failure responses must include this header. Some clients refuse to retry without it. |
-| **JSON-RPC error body, not plain text** | Even on a 401, MCP clients expect a JSON-RPC envelope. We give them one. |
-| **`scopes` and `extra.tier`** | We render the tier as both a scope string (`tier:premium` — the spec's primary signal) and a typed `extra` field. Handlers can read whichever shape they prefer. |
+| `accept` | User filled the form and submitted; `content` has the values |
+| `decline` | User explicitly said no — different from cancel |
+| `cancel` | User dismissed the dialog without answering |
 
-## The tier helper (`src/auth/require-tier.ts`)
+**Why `requestedSchema` and not just a yes/no?** Because elicitation supports rich forms: enums, multi-selects, numbers, arrays. It's the same primitive used for "the agent needs to confirm a destructive action with you" *and* "the agent needs you to fill in a missing field" — including, eventually, OAuth flows in step 10.
+
+If the client doesn't support elicitation, `sendRequest` throws. We log and proceed unconfirmed — degrade gracefully so older clients still work.
+
+## 3. Roots — `save_apod_to_disk`
 
 ```ts
-export function requireTier(authInfo, required) {
-  const have = getTier(authInfo);
-  if (have === "unauthenticated") return { ok: true };  // stdio = trusted local
-  if (required === "basic") return { ok: true };
-  if (have === "premium") return { ok: true };
-  return { ok: false, reason: `requires 'premium'; you have '${have}'.` };
+const result = await extra.sendRequest(
+  { method: "roots/list", params: {} },
+  ListRootsResultSchema,
+);
+const fileRoot = result.roots.find(r => r.uri.startsWith("file://"));
+const rootPath = path.resolve(fileURLToPath(fileRoot.uri));
+const target = path.resolve(rootPath, filename);
+if (!target.startsWith(rootPath + path.sep)) {
+  return toolError(new Error("Refusing path escape."));
 }
+await fs.writeFile(target, imageBytes);
 ```
 
-The "unauthenticated → trusted" branch is deliberate. **stdio runs as the local user** — whoever launched the process is, by definition, allowed everything. The HTTP path always has `authInfo` set (the middleware rejects unauth requests before the SDK even sees them), so this branch only fires for stdio.
+Roots are **the client's declaration of where the server is allowed to operate**. The server has no inherent permission to touch the filesystem — it has to ask, get a list of permitted directories, and stay within them.
 
-## Tools using it
+Three things to do every time:
 
-```ts
-// src/tools/get_neo_history.ts
-instrumentTool("get_neo_history", async ({ start_date, num_weeks }, extra) => {
-  const tier = requireTier(extra?.authInfo, "premium");
-  if (!tier.ok) return toolError(new Error(tier.reason));
-  // … normal logic
-})
-```
+1. **Ask** — `roots/list` request
+2. **Choose** — pick a `file://` root (clients may also expose `https://` workspaces, etc.)
+3. **Sandbox** — resolve target path and refuse if it escapes the root (`..` traversal, symlinks, absolute paths)
 
-Same shape in `near-earth-objects.ts`. **The gate is one line at the top of the handler.** No registration-time complexity, no separate "premium tools" registry — just a check that runs per call.
+Without roots a tool that wrote anywhere on disk would be a security catastrophe. Roots make the server *ask permission* before touching the filesystem — and make the boundaries explicit and inspectable.
 
-> **Stretch alternative**: filter tools at registration time so basic users never see premium tools in `tools/list`. The SDK exposes `RegisteredTool.disable()` — see exercise 3.
-
-## The `whoami` tool
-
-```ts
-async (_args, extra) => {
-  const auth = extra?.authInfo;
-  if (!auth) return { content: [{ type: "text", text: "unauthenticated — stdio, trusted local." }] };
-  return { content: [{ type: "text", text: `Authenticated as ${auth.clientId}\nTier: ${auth.extra?.tier}` }] };
-}
-```
-
-Useful for confirming the auth pipeline works without making any upstream calls. Run it from any client and you immediately know what identity the server resolved.
+VSCode auto-exposes its workspace folders as roots. Inspector lets you configure roots in its settings. Cursor varies by version.
 
 ## Run and test
 
-### 1. Stdio (no auth — unchanged)
+### Sampling — Inspector
 
 ```bash
 npm run inspect
-# whoami → "unauthenticated — stdio, trusted local."
-# get_neo_history works with no token
 ```
 
-### 2. HTTP — basic tier
+Run `summarize_apod` with `date: "2024-01-01"`. Inspector will:
 
-```bash
-WORKSHOP_TOKENS=workshop-basic:alice:basic,workshop-premium:bob:premium \
-  npm run dev:http
+1. Show a dialog asking you to approve the sampling request
+2. Forward the request to its configured LLM (you may need to set an API key in Inspector's settings)
+3. Return the summary as the model's response
+4. The tool result will show **"Summary via client LLM (model: <name>, stop reason: ...)"**
+
+If you decline the approval, the tool reports the error.
+
+### Elicitation — anywhere supporting it
+
+Run `get_neo_history` with `num_weeks: 6` (above the threshold). The client should pop up a dialog asking "Proceed with multi-week fetch?" with a checkbox. Click cancel/decline → tool returns `User cancelled the 6-week fetch.` Click accept and confirm the checkbox → tool runs as normal.
+
+`num_weeks: 3` doesn't trigger elicitation — it's below the threshold. Tweak the threshold in the source (`ELICIT_THRESHOLD_WEEKS`).
+
+### Roots — Inspector
+
+In Inspector's **Configuration** → **Roots**, add a directory (e.g. `/tmp/apod-test`). Run `save_apod_to_disk` with `date: "2024-01-01"`. Tool returns:
+
+```
+Saved **NGC 1232: A Grand Design Spiral Galaxy** (... bytes) to:
+  /tmp/apod-test/apod-2024-01-01.jpg
+Root: /tmp/apod-test
 ```
 
-In another terminal:
+Without roots configured: tool returns `Client has no declared roots — nothing I'm allowed to write to.`
 
-```bash
-SESSION=$(curl -sS -i -X POST http://localhost:3300/mcp \
-  -H "Authorization: Bearer workshop-basic" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
-  | tr -d '\r' | grep -i '^mcp-session-id:' | awk '{print $2}')
+### Roots — VSCode
 
-# whoami → "Authenticated as alice / Tier: basic"
-curl -sS -X POST http://localhost:3300/mcp \
-  -H "Authorization: Bearer workshop-basic" \
-  -H "Mcp-Session-Id: $SESSION" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{}}}'
-
-# get_neo_history → tool error: "requires 'premium'; you have 'basic'."
-```
-
-### 3. HTTP — premium tier
-
-Same as above with `Authorization: Bearer workshop-premium`. `whoami` reports `Tier: premium`, and `get_neo_history` runs.
-
-### 4. HTTP — no token
-
-```bash
-curl -sS -i -X POST http://localhost:3300/mcp \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-# → 401 Unauthorized
-# → WWW-Authenticate: Bearer realm="workshop-mcp"
-```
-
-### Inspector
-
-In the Inspector → **Configuration**: under "Authentication" set `Authorization: Bearer workshop-premium` (or basic). Reconnect. The tool list and `whoami` will reflect the chosen tier.
-
-## Langfuse traces with identity
-
-`whoami` and the other tools all run inside `instrumentTool`, which captures `extra.authInfo`. After running tools as Alice and Bob, refresh Langfuse — traces include the user as part of the trace input metadata. You can filter by user in the dashboard.
+Open a workspace; VSCode automatically exposes the workspace folder as a root. The tool finds it without configuration.
 
 ## Exercise
 
-1. **Add a `read-only` scope.** Some users should be able to read APOD but not search the image library. Implement with a new tier or with explicit scopes (e.g., `nasa:read`, `nasa:search`). Update `requireTier` accordingly.
-2. **Make 401 responses Langfuse-traceable.** Right now auth failures never reach a tool, so they don't appear in traces. Add a Langfuse `event` from the middleware so denied requests show up.
-3. **Capability filtering at `tools/list`.** Wire the auth context into `createServer(authInfo)` so basic users never see premium tools advertised. Hint: keep references to the `RegisteredTool` returned by `registerTool()` and call `.disable()` based on auth at session init.
-4. **Stretch — token introspection.** Replace the static allowlist with a JWT verifier (`jose` or `jsonwebtoken`). Tier becomes a JWT claim. The middleware shape doesn't change — only `lookupToken` does.
+1. **Multi-step elicitation.** Modify `summarize_apod` to first elicit a `style` (enum of "formal" / "casual" / "rhyming") before sampling. Use the elicited value in the systemPrompt.
+2. **Roots picker.** When more than one root is provided, instead of picking the first `file://`, elicit the user's choice as an enum. Pure roots → elicitation chain demo.
+3. **Stretch — sampling with image input.** Some clients support image content blocks in sampling messages. Pass the APOD image base64 alongside the text and ask "describe what you see in this image."
+4. **Stretch — model preferences.** Sampling supports `modelPreferences` to hint the desired model. Add `modelPreferences: { hints: [{ name: "claude-3-5-sonnet" }], intelligencePriority: 0.8 }` and observe how the client honours it.
 
 ## Common gotchas
 
-- **CORS allowlist must include `Authorization`.** Step 07 already added this. Without it, browsers strip the header on cross-origin requests and every call comes through as 401.
-- **stdio + auth = mismatch.** Don't add bearer middleware to stdio. Stdio has no HTTP layer to put a header on, and the local user is implicitly trusted.
-- **Tokens in URLs** are a leak vector — they end up in proxy logs, browser history, referers. Always pass via `Authorization` header.
-- **Don't log the token.** Our Langfuse instrumentation captures `extra.authInfo` which includes `token`. In production, redact it the same way we redacted `api_key` from URLs in step 06.
-- **Token rotation**. Real-world tokens expire. Wire `expiresAt` into AuthInfo, check it in middleware, return 401 with `error="token_expired"` so clients can refresh.
+- **Sampling needs client capability.** A client that doesn't advertise sampling at initialize time can't be asked. Our error handling catches this and reports it cleanly — clients vary in support.
+- **Elicitation isn't validation.** A user can `decline` a request that the schema says is required. Always handle the three actions explicitly. `default: false` on a boolean doesn't mean the user has to flip it true.
+- **Roots can be relative URIs.** Some clients pass things like `file:///workspace/proj`. Always `fileURLToPath` + `path.resolve` to canonicalise before comparing.
+- **Path escape is real.** Even with the client's permission, sanitise filenames (no path separators, no `..`). The check `target.startsWith(rootPath + path.sep)` is the canonical pattern; don't reinvent it with regex.
+- **Network calls inside elicitation timeouts.** Some clients time out elicitation if the user doesn't respond fast. Don't block other I/O while you wait. Our handler does the elicit *before* fetching, which is the correct order.
 
 ## Next
 
 ```bash
-git checkout 09-advanced
+git checkout 10-production
 ```

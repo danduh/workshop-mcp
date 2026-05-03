@@ -1,9 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { ElicitResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { getNeoFeed, type NearEarthObject } from "../nasa/client.js";
 import { toolError } from "../util/tool-error.js";
 import { instrumentTool } from "../util/langfuse.js";
 import { requireTier } from "../auth/require-tier.js";
+
+const ELICIT_THRESHOLD_WEEKS = 4;
 
 const MAX_WEEKS = 12;
 const MS_PER_DAY = 86_400_000;
@@ -38,6 +41,42 @@ export function register(server: McpServer): void {
     instrumentTool("get_neo_history", async ({ start_date, num_weeks }, extra) => {
       const tier = requireTier(extra?.authInfo, "premium");
       if (!tier.ok) return toolError(new Error(tier.reason));
+
+      // Elicit explicit confirmation for long jobs. If the client doesn't
+      // support elicitation we proceed without asking (degrade gracefully).
+      if (num_weeks > ELICIT_THRESHOLD_WEEKS) {
+        try {
+          const elicit = await extra.sendRequest(
+            {
+              method: "elicitation/create",
+              params: {
+                message: `This will fetch ${num_weeks} weeks of NEO data — that's ${num_weeks} chained calls to NASA. Proceed?`,
+                requestedSchema: {
+                  type: "object",
+                  properties: {
+                    confirmed: {
+                      type: "boolean",
+                      title: "Proceed with multi-week fetch?",
+                      description: `${num_weeks} sequential NASA calls; could take 10+ seconds.`,
+                      default: false,
+                    },
+                  },
+                },
+              },
+            },
+            ElicitResultSchema,
+          );
+          if (elicit.action !== "accept" || elicit.content?.confirmed !== true) {
+            return toolError(
+              new Error(`User ${elicit.action}ed the ${num_weeks}-week fetch.`),
+            );
+          }
+        } catch (err) {
+          console.error(
+            `[neo-history] elicitation unsupported, proceeding: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
 
       const startMs = Date.parse(start_date);
       if (Number.isNaN(startMs)) {
