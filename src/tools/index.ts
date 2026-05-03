@@ -4,6 +4,7 @@ import * as apod from "./apod.js";
 import * as imageSearch from "./image-search.js";
 import * as nearEarthObjects from "./near-earth-objects.js";
 import * as neoHistory from "./neo-history.js";
+import * as whoami from "./whoami.js";
 
 /**
  * Register every tool the server exposes.
@@ -18,4 +19,5 @@ export function registerAllTools(server: McpServer): void {
   imageSearch.register(server);
   nearEarthObjects.register(server);
   neoHistory.register(server);
+  whoami.register(server);
 }

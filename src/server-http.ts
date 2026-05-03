@@ -3,6 +3,7 @@ import cors from "cors";
 import { randomUUID } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { attachShutdownHandlers, createServer } from "./server-shared.js";
+import { bearerAuth } from "./auth/middleware.js";
 
 attachShutdownHandlers();
 
@@ -50,7 +51,7 @@ function isInitialize(body: unknown): boolean {
   );
 }
 
-app.post("/mcp", async (req: Request, res: Response): Promise<void> => {
+app.post("/mcp", bearerAuth, async (req: Request, res: Response): Promise<void> => {
   const sessionId = req.header("mcp-session-id");
   let transport: StreamableHTTPServerTransport;
 
@@ -86,7 +87,7 @@ app.post("/mcp", async (req: Request, res: Response): Promise<void> => {
 });
 
 // GET = open the server-initiated SSE stream (for notifications, progress)
-app.get("/mcp", async (req: Request, res: Response): Promise<void> => {
+app.get("/mcp", bearerAuth, async (req: Request, res: Response): Promise<void> => {
   const sessionId = req.header("mcp-session-id");
   if (!sessionId || !transports.has(sessionId)) {
     res.status(400).end();
@@ -96,7 +97,7 @@ app.get("/mcp", async (req: Request, res: Response): Promise<void> => {
 });
 
 // DELETE = explicit session termination
-app.delete("/mcp", async (req: Request, res: Response): Promise<void> => {
+app.delete("/mcp", bearerAuth, async (req: Request, res: Response): Promise<void> => {
   const sessionId = req.header("mcp-session-id");
   if (!sessionId || !transports.has(sessionId)) {
     res.status(400).end();

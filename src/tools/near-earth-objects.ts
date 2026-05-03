@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getNeoFeed, type NearEarthObject } from "../nasa/client.js";
 import { toolError } from "../util/tool-error.js";
 import { instrumentTool } from "../util/langfuse.js";
+import { requireTier } from "../auth/require-tier.js";
 
 const MAX_RANGE_DAYS = 7; // NASA's hard limit on /neo/rest/v1/feed
 
@@ -52,7 +53,10 @@ export function register(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    instrumentTool("get_near_earth_objects", async ({ start_date, end_date }) => {
+    instrumentTool("get_near_earth_objects", async ({ start_date, end_date }, extra) => {
+      const tier = requireTier(extra?.authInfo, "premium");
+      if (!tier.ok) return toolError(new Error(tier.reason));
+
       const startMs = Date.parse(start_date);
       const endMs = Date.parse(end_date);
       if (Number.isNaN(startMs) || Number.isNaN(endMs)) {

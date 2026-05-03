@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getNeoFeed, type NearEarthObject } from "../nasa/client.js";
 import { toolError } from "../util/tool-error.js";
 import { instrumentTool } from "../util/langfuse.js";
+import { requireTier } from "../auth/require-tier.js";
 
 const MAX_WEEKS = 12;
 const MS_PER_DAY = 86_400_000;
@@ -35,6 +36,9 @@ export function register(server: McpServer): void {
       },
     },
     instrumentTool("get_neo_history", async ({ start_date, num_weeks }, extra) => {
+      const tier = requireTier(extra?.authInfo, "premium");
+      if (!tier.ok) return toolError(new Error(tier.reason));
+
       const startMs = Date.parse(start_date);
       if (Number.isNaN(startMs)) {
         return toolError(new Error(`Invalid start_date: ${start_date}`));
