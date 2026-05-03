@@ -1,125 +1,108 @@
-# Step 04 — Resources
+# Step 05 — Prompts (with completions)
 
-> **You are on branch `04-resources`.** When you finish this step, run `git checkout 05-prompts` to continue.
+> **You are on branch `05-prompts`.** When you finish this step, run `git checkout 06-observability` to continue.
 > The master plan lives in [WORKSHOP.md](./WORKSHOP.md).
 
 ## Learning objectives
 
 By the end of this step you will:
 
-- Understand the **difference between a tool and a resource**, and when to reach for which
-- Have shipped a **static resource**, a **URI template** with no listing, and a **URI template with a custom list callback**
-- Know the shape of `resources/list` and `resources/read` JSON-RPC traffic
+- Understand what an MCP **prompt** is — and how it differs from tools and resources
+- Have shipped three prompts that together cover **simple text**, **server-side data fetching**, and **autocompletion**
+- Know how the `completable()` helper makes argument fields autocomplete in clients
+- Know when a prompt is the right primitive vs. a tool vs. a resource
 
 ## What's new in this branch
 
 ```
-src/resources/
-├── index.ts                  ← registerAllResources(server)
-├── missions.ts               ← STATIC: nasa://missions
-├── image-by-id.ts            ← TEMPLATE: nasa://images/{nasa_id}
-└── epic-by-date.ts           ← TEMPLATE: nasa://epic/{date}
-src/nasa/client.ts            ← extended: getImageDetails, getEpicForDate, getEpicAvailableDates
-src/server.ts                 ← also calls registerAllResources(server)
+src/data/missions.ts             ← extracted from src/resources/missions.ts; now a shared source of truth
+src/resources/missions.ts        ← imports from data/missions
+src/prompts/
+├── index.ts                     ← registerAllPrompts(server)
+├── explain-apod.ts              ← fetches APOD, returns user message + image
+├── asteroid-briefing.ts         ← fetches NEO data, returns formatted briefing prompt
+└── compare-missions.ts          ← uses completable() for autocomplete on both args
+src/server.ts                    ← also calls registerAllPrompts(server)
 ```
 
-## Tool vs Resource — the mental model
+## Three primitives, three jobs
 
-| | **Tool** | **Resource** |
+| Primitive | Initiated by | Purpose |
 |---|---|---|
-| Verb | "Do" | "Read" |
-| Side effects | Maybe | Never |
-| Discovery | `tools/list` (full schema) | `resources/list` (URIs + metadata) |
-| Identification | Name | URI |
-| Arguments | Free-form (validated by `inputSchema`) | URI template variables only |
-| Equivalent in your codebase | Function call | File / database row |
+| **Tool** | The model | "Do something — call this function and use the result" |
+| **Resource** | The user (typically) | "Here's a file/document; consider it as context" |
+| **Prompt** | The user | "Run this saved-conversation template, with these arguments" |
 
-When in doubt, both can carry the same data. The same APOD payload can ship as `get_apod` tool *or* as a `nasa://apod/{date}` resource — see the exercise. Picking depends on **how the LLM should think about it**: if the model should "decide to invoke this", it's a tool; if it should "consult the file", it's a resource.
+A prompt is essentially a **server-authored conversation seed**. The user picks `compare_missions(Hubble, JWST)` from a slash-menu in their client; the server expands that into the actual messages that get sent to the model. The model never invents prompts on its own.
 
-Many clients also surface resources differently in the UI — VSCode, for instance, lets the user paste resources into the chat as context, separate from the tool-call mechanism.
+In VSCode/Cursor: prompts show up as slash commands or in a picker. In Claude Desktop: same idea — the user chooses a prompt by name and fills in arguments.
 
-## Resource-by-resource walkthrough
+## Prompt-by-prompt walkthrough
 
-### `missions.ts` — static
+### `explain_apod_for_kids` — server-side data + image embedding
 
 ```ts
-server.registerResource(
-  "missions",
-  "nasa://missions",
-  { title: "...", description: "...", mimeType: "application/json" },
-  async (uri) => ({
-    contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(...) }],
-  }),
+async ({ date }) => {
+  const apod = await getApod({ date });
+  const messages = [{ role: "user", content: { type: "text", text: `I'm 10 years old. ...` } }];
+  if (apod.media_type === "image") {
+    // fetch + base64; push as { type: "image", data, mimeType }
+  }
+  return { description: `APOD for ${apod.date}`, messages };
+}
+```
+
+Key idea: **the server does the fetching, the model gets the result inline**. The user picks the prompt; the server returns a `messages` array with the explanation text and (when available) the picture itself. By the time the model sees the message, all the context is already there.
+
+This is the prompt pattern at its most useful — saving the user from a multi-step "fetch, then ask" dance.
+
+### `asteroid_week_briefing` — a structured table in the prompt
+
+```ts
+const tableHeader = "| date | object | miss (km) | speed (km/s) | max ⌀ (m) | hazardous |";
+const tableSep = "|---|---|---|---|---|---|";
+const tableBody = top.map(r => `| ${r.date} | ${r.name} | ... |`).join("\n");
+```
+
+The handler aggregates the NEO feed into a Markdown table sorted by miss distance. The model gets clean, scannable data plus an instruction template specifying the four-paragraph briefing format.
+
+This pattern shows up constantly in production prompts: **fetch raw data, transform into a model-friendly format, package with explicit formatting instructions.**
+
+### `compare_missions` — autocompletion with `completable()`
+
+```ts
+import { completable } from "@modelcontextprotocol/sdk/server/completable.js";
+import { suggestMissionNames } from "../data/missions.js";
+
+const missionNameArg = completable(
+  z.string().describe("Mission name. Autocompletes against the missions catalog."),
+  async (partial) => suggestMissionNames(partial ?? ""),
 );
+
+argsSchema: {
+  mission_a: missionNameArg,
+  mission_b: missionNameArg,
+}
 ```
 
-Static resources use a **plain URI string** as the second argument. `resources/list` will include them automatically — the SDK lists every static resource registered.
+`completable(schema, completer)` wraps a Zod schema with a completion callback. When a client calls the `completion/complete` JSON-RPC method against that argument with a partial value (e.g. `"hub"`), the SDK calls our `suggestMissionNames("hub")` and ships the result back.
 
-The body of the response is `{ contents: [...] }` where each entry has:
-- `uri` — typically echo back the request URI
-- `mimeType` — content type
-- One of `text` or `blob` — UTF-8 string or base64 binary
+The result: in a UI that supports completions, typing in the `mission_a` field pops up a list filtered by what the user has typed. **No round-trip to the model** — the suggestions come straight from the server.
 
-The data here is hand-curated: 10 well-known NASA missions. Pure JSON, no I/O.
+Single source of truth: both the `nasa://missions` resource and the `compare_missions` prompt import from `src/data/missions.ts`. Adding a mission updates both at once.
 
-### `image-by-id.ts` — templated, no listing
+## When to choose a prompt
 
-```ts
-server.registerResource(
-  "image-by-id",
-  new ResourceTemplate("nasa://images/{nasa_id}", { list: undefined }),
-  { title: "...", description: "...", mimeType: "application/json" },
-  async (uri, { nasa_id }) => { /* fetch */ },
-);
-```
+If the workflow is...
 
-The second argument is a **`ResourceTemplate`**. The URI pattern uses [RFC 6570](https://datatracker.ietf.org/doc/html/rfc6570) syntax — `{nasa_id}` is a variable. The handler signature gets a second arg with the parsed variables.
+| Pattern | Reach for |
+|---|---|
+| "I want the model to look this up itself" | **Tool** |
+| "Here's reference data the model should know about" | **Resource** |
+| "I do this same multi-step workflow over and over" | **Prompt** |
+| "The model needs both data and instructions on how to format its response" | **Prompt** |
 
-**`list: undefined` is deliberate**, not lazy. The Image Library has ~140k items; listing them isn't useful to a client and would explode `resources/list` responses. The SDK requires you to pass the field explicitly so you can't accidentally forget to provide a list.
-
-> Discovery for this resource is via the `search_nasa_images` tool — once the LLM has a `nasa_id`, it constructs the URI `nasa://images/PIA07081` and reads it. Tools and resources cooperate.
-
-The handler combines two upstream calls (`/search?nasa_id=` for metadata + `/asset/` for asset URLs) via `Promise.all` and returns one merged JSON document.
-
-### `epic-by-date.ts` — templated WITH listing
-
-```ts
-new ResourceTemplate("nasa://epic/{date}", {
-  list: async () => {
-    const dates = await getEpicAvailableDates();
-    const recent = dates.slice(0, 7);
-    return {
-      resources: recent.map(date => ({
-        uri: `nasa://epic/${date}`,
-        name: `EPIC ${date}`,
-        description: `EPIC full-disk Earth imagery captured on ${date} (UTC).`,
-        mimeType: "application/json",
-      })),
-    };
-  },
-}),
-```
-
-When listing makes sense, the `list` callback returns a **concrete set of URIs** — here, the 7 most recent dates that have EPIC imagery. A client showing a resource picker can populate it directly without calling NASA itself.
-
-The `list` callback is *just* for discovery. Reading still goes through the `read` callback below it, which fetches the actual EPIC data for that date.
-
-## How clients talk to resources
-
-Two JSON-RPC methods:
-
-```jsonc
-// Discovery
-{ "method": "resources/list" }
-// → { "resources": [{ uri, name, description, mimeType }, ...],
-//     "resourceTemplates": [{ uriTemplate, name, description, mimeType }, ...] }
-
-// Read
-{ "method": "resources/read", "params": { "uri": "nasa://missions" } }
-// → { "contents": [{ uri, mimeType, text|blob }, ...] }
-```
-
-A static URI shows up in `resources` directly. A template shows up in `resourceTemplates` and the client must construct the concrete URI before calling `resources/read`.
+A prompt is a *workflow*. A tool is a *function*. A resource is a *file*.
 
 ## Run and test
 
@@ -128,39 +111,38 @@ npm run typecheck
 npm run inspect
 ```
 
-In the Inspector → **Resources** tab:
+In the Inspector → **Prompts** tab:
 
-1. **`nasa://missions`** is listed under static resources. Click → see the JSON catalog.
-2. **`nasa://epic/{date}`** appears under templates *and* the `list` callback's recent-7 dates appear as ready-to-pick items.
-3. **`nasa://images/{nasa_id}`** appears under templates only (no `list`). Type `PIA07081` into the variable field and read it.
-4. Try a **bad nasa_id** — `nasa://images/THIS_DOES_NOT_EXIST`. The handler doesn't currently catch the error — it bubbles up as a JSON-RPC error. (See exercise 2.)
+1. **`explain_apod_for_kids`** — leave `date` blank for today, or try `2024-01-01`. See the user message and (when applicable) the embedded image.
+2. **`asteroid_week_briefing`** with `start_date: "2024-01-01"` — see the assembled Markdown table and instruction template.
+3. **`compare_missions`** — start typing `hub` in `mission_a` and watch the autocomplete suggest "Hubble Space Telescope". Pick "Hubble Space Telescope" and "James Webb Space Telescope" and see the comparison prompt expand.
+4. **`compare_missions`** with `mission_a: "made-up"` — see the graceful fallback message listing the catalog.
 
-Or pipe raw JSON-RPC:
+Or pipe raw JSON-RPC for `completion/complete`:
 
 ```bash
-printf '%s\n%s\n%s\n%s\n' \
+printf '%s\n%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1.0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"nasa://missions"}}' \
-| timeout 10 node_modules/.bin/tsx src/server.ts 2>/dev/null
+  '{"jsonrpc":"2.0","id":2,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"compare_missions"},"argument":{"name":"mission_a","value":"vo"}}}' \
+| timeout 10 node_modules/.bin/tsx src/server.ts 2>/dev/null | tail -1 | jq '.result.completion.values'
 ```
 
 ## Exercise
 
-1. **Add `nasa://apod/{date}`** as a templated resource that mirrors the `get_apod` tool. Use it from the Inspector. Discuss in the room: when would you pick the resource over the tool?
-2. **Wrap resource reads in error handling.** Right now an invalid `nasa_id` throws and the client sees a JSON-RPC error. Catch the error and return a `contents: [{ ..., text: "Error: ..." }]` instead. (Resources don't have an `isError` flag — error reporting is via content.)
-3. **Stretch**: add a `complete` callback for `nasa://images/{nasa_id}` that hits the search API and returns autocomplete suggestions. We'll come back to completions in step 05.
+1. **Add a `style` argument** to `explain_apod_for_kids` with completions (`enum: ["formal", "casual", "rhyming"]`) and have the prompt vary the instruction wording. Use `completable(z.string(), ...)` with a fixed list.
+2. **Make `asteroid_week_briefing`'s `start_date` argument completable** — suggest the last 7 days. Use `new Date()` to compute them.
+3. **Stretch**: add a `prompts/list_changed` notification path. Hint: the SDK's `RegisteredPrompt` exposes `enable()` / `disable()` — toggle one and watch the client refetch the prompt list.
 
 ## Common gotchas
 
-- **`list: undefined` is required, not optional**. Forgetting it is a TypeScript error — the SDK forces you to make the choice deliberately.
-- **`list` returns concrete URIs, not patterns**. `resources/list` enumerates *resources*; templates are advertised separately under `resourceTemplates` in the same response.
-- **Resources don't have `isError`**. Throwing produces a JSON-RPC error response. To report a "soft" failure, return a content block with the error text and a non-error mimeType. There's less convention here than in tools.
-- **URI scheme is yours to invent**. We use `nasa://` because it's specific and unlikely to clash with `file://`, `http://`, etc. Pick something clearly namespaced for your domain.
+- **Prompt arguments are strings**. The MCP spec restricts them to string types — Zod numbers, booleans, etc. don't translate. Validate the *content* of the string (regex, parsing) inside the handler.
+- **Prompts can't return `isError`**. They produce messages. If something goes wrong, return a user message that explains the problem (see the unknown-mission fallback in `compare_missions`).
+- **Completions are NOT validation**. A completer can suggest values but the user is free to type anything. Always re-validate inside the prompt handler — that's why we have `findMission` lookup.
+- **The `completable()` import path**. It's `@modelcontextprotocol/sdk/server/completable.js`, not `/server` proper. The wildcard subpath `./*` in the SDK's exports map is what makes this work.
 
 ## Next
 
 ```bash
-git checkout 05-prompts
+git checkout 06-observability
 ```

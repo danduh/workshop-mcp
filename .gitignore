@@ -30,3 +30,6 @@ Thumbs.db
 # Coverage / test
 coverage/
 .nyc_output/
+
+# Personal scratchpad — for your own notes, demo scripts, scratch files.
+.hidden/
