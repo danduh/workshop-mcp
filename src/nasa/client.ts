@@ -1,11 +1,15 @@
 import "dotenv/config";
 
 const BASE_URL = "https://api.nasa.gov";
+const IMAGES_BASE_URL = "https://images-api.nasa.gov";
 
 /**
  * NASA API key. Falls back to `DEMO_KEY` (rate-limited to 30/hour, 50/day,
- * shared across all callers using it). For workshop attendees: get a free
+ * shared across all callers using it). Workshop attendees: get a free
  * personal key at https://api.nasa.gov/ — it arrives instantly by email.
+ *
+ * Note: the NASA Image and Video Library (`images-api.nasa.gov`) is a
+ * separate service and does NOT require an API key.
  */
 const API_KEY: string = process.env.NASA_API_KEY ?? "DEMO_KEY";
 
@@ -21,7 +25,7 @@ export class NasaApiError extends Error {
 }
 
 /**
- * Thin wrapper around `fetch`:
+ * Thin wrapper around `fetch` for endpoints on `api.nasa.gov`:
  *   - prefixes `BASE_URL`
  *   - injects `api_key`
  *   - drops `undefined` params (so optional Zod fields don't become "undefined" strings)
@@ -38,18 +42,25 @@ export async function nasaFetch<T>(
       url.searchParams.set(key, String(value));
     }
   }
+  return fetchJson<T>(url, "NASA API");
+}
 
+async function fetchJson<T>(url: URL, label: string): Promise<T> {
   const res = await fetch(url);
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new NasaApiError(
-      `NASA API ${res.status} ${res.statusText} for ${path}`,
+      `${label} ${res.status} ${res.statusText} for ${url.pathname}`,
       res.status,
       body,
     );
   }
   return (await res.json()) as T;
 }
+
+// ---------------------------------------------------------------------------
+// APOD
+// ---------------------------------------------------------------------------
 
 export interface ApodResponse {
   date: string;
@@ -67,4 +78,83 @@ export async function getApod(args: {
   hd?: boolean | undefined;
 }): Promise<ApodResponse> {
   return nasaFetch<ApodResponse>("/planetary/apod", args);
+}
+
+// ---------------------------------------------------------------------------
+// NASA Image and Video Library
+// ---------------------------------------------------------------------------
+
+export interface ImageSearchData {
+  title: string;
+  description?: string;
+  date_created: string;
+  nasa_id: string;
+  keywords?: string[];
+  media_type: string;
+  center?: string;
+  photographer?: string;
+}
+
+export interface ImageSearchLink {
+  href: string;
+  rel: string;
+  render?: string;
+}
+
+export interface ImageSearchItem {
+  data: ImageSearchData[];
+  links?: ImageSearchLink[];
+}
+
+export interface ImageSearchResponse {
+  collection: {
+    items: ImageSearchItem[];
+    metadata?: { total_hits?: number };
+  };
+}
+
+export async function searchImages(args: {
+  q: string;
+  media_type?: "image" | "video" | "audio" | undefined;
+  year_start?: string | undefined;
+  year_end?: string | undefined;
+  page_size?: number | undefined;
+}): Promise<ImageSearchResponse> {
+  const url = new URL("/search", IMAGES_BASE_URL);
+  for (const [key, value] of Object.entries(args)) {
+    if (value !== undefined) url.searchParams.set(key, String(value));
+  }
+  return fetchJson<ImageSearchResponse>(url, "NASA Images API");
+}
+
+// ---------------------------------------------------------------------------
+// Near-Earth Objects
+// ---------------------------------------------------------------------------
+
+export interface NeoCloseApproach {
+  close_approach_date: string;
+  miss_distance: { kilometers: string };
+  relative_velocity: { kilometers_per_second: string };
+}
+
+export interface NearEarthObject {
+  id: string;
+  name: string;
+  is_potentially_hazardous_asteroid: boolean;
+  estimated_diameter: {
+    meters: { estimated_diameter_min: number; estimated_diameter_max: number };
+  };
+  close_approach_data: NeoCloseApproach[];
+}
+
+export interface NeoFeedResponse {
+  element_count: number;
+  near_earth_objects: Record<string, NearEarthObject[]>;
+}
+
+export async function getNeoFeed(args: {
+  start_date: string;
+  end_date: string;
+}): Promise<NeoFeedResponse> {
+  return nasaFetch<NeoFeedResponse>("/neo/rest/v1/feed", args);
 }
