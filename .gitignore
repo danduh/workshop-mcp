@@ -19,7 +19,6 @@ yarn-error.log*
 
 # Editor
 .vscode/*
-!.vscode/mcp.json
 !.vscode/mcp.example.json
 .idea/
 *.swp

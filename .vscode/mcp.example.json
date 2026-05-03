@@ -1,0 +1,12 @@
+{
+  "//": "Copy this file to .vscode/mcp.json (which is git-ignored).",
+  "//1": "VSCode 1.99+ and Cursor both read this format.",
+  "//2": "After saving mcp.json, open the Chat view and the workshop-mcp server should appear.",
+  "servers": {
+    "workshop-mcp": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["tsx", "${workspaceFolder}/src/server.ts"]
+    }
+  }
+}
